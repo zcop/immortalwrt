@@ -358,6 +358,29 @@ int yt921x_tag_8021q_vlan_del(struct dsa_switch *ds, int port, u16 vid);
 int yt921x_qinq_setup(struct yt921x_priv *priv);
 int yt921x_qinq_acl_setup(struct yt921x_priv *priv);
 int yt921x_qinq_acl_teardown(struct yt921x_priv *priv);
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_QINQ_MC)
+void yt921x_qinq_mc_start(struct yt921x_priv *priv);
+void yt921x_qinq_mc_stop(struct yt921x_priv *priv);
+void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port);
+bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *br,
+		       __be32 group, const u32 *ifindices, unsigned int count,
+		       struct dsa_qinq_ipv4_mc_path *path);
+
+static inline bool yt921x_qinq_mc_owns_block(const struct yt921x_priv *priv,
+					    unsigned int block)
+{
+	return priv->qinq_mc && block == YT921X_QINQ_MC_ACL_BLOCK;
+}
+#else
+static inline void yt921x_qinq_mc_start(struct yt921x_priv *priv) {}
+static inline void yt921x_qinq_mc_stop(struct yt921x_priv *priv) {}
+static inline void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port) {}
+static inline bool yt921x_qinq_mc_owns_block(const struct yt921x_priv *priv,
+					    unsigned int block)
+{
+	return false;
+}
+#endif
 int yt921x_qinq_restore_standalone(struct yt921x_priv *priv, int port);
 
 #endif

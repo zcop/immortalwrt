@@ -945,6 +945,7 @@ $(eval $(call KernelPackage,dsa-qca8k))
 
 PKG_CONFIG_DEPENDS += CONFIG_DSA_YT921X_EXPERIMENTAL_8021Q
 PKG_CONFIG_DEPENDS += CONFIG_DSA_YT921X_EXPERIMENTAL_QINQ
+PKG_CONFIG_DEPENDS += CONFIG_DSA_YT921X_QINQ_MULTICAST
 
 define KernelPackage/dsa-yt921x
   SUBMENU:=$(NETWORK_DEVICES_MENU)
@@ -961,7 +962,7 @@ define KernelPackage/dsa-yt921x
 	$(LINUX_DIR)/net/dsa/tag_yt921x_8021q.ko \
 	$(LINUX_DIR)/net/dsa/tag_yt921x_qinq.ko
   AUTOLOAD:=$(call AutoLoad,42,yt921x_driver,1)
-  MODPARAMS.yt921x_driver:=$(strip $(if $(filter y,$(CONFIG_DSA_YT921X_EXPERIMENTAL_8021Q)),experimental_8021q=1) $(if $(filter y,$(CONFIG_DSA_YT921X_EXPERIMENTAL_QINQ)),experimental_qinq=1))
+  MODPARAMS.yt921x_driver:=$(strip $(if $(filter y,$(CONFIG_DSA_YT921X_EXPERIMENTAL_8021Q)),experimental_8021q=1) $(if $(filter y,$(CONFIG_DSA_YT921X_EXPERIMENTAL_QINQ)),experimental_qinq=1) $(if $(filter y,$(CONFIG_DSA_YT921X_QINQ_MULTICAST)),qinq_multicast=1))
 endef
 
 define KernelPackage/dsa-yt921x/description
@@ -990,6 +991,15 @@ define KernelPackage/dsa-yt921x/config
         implies experimental_8021q. The boot modules load before the
         writable overlay, so this must be part of the image. NSS takeover
         depends on the selected platform driver and board integration.
+
+    config DSA_YT921X_QINQ_MULTICAST
+      bool "Enable experimental routed IPv4 IPTV offload"
+      depends on TARGET_qualcommax_ipq50xx_DEVICE_xiaomi_cr881x_nss
+      depends on DSA_YT921X_EXPERIMENTAL_QINQ
+      help
+        Reserve a switch ACL block for up to two routed IPv4 multicast
+        groups on a VLAN-unaware wired LAN bridge. This requires separate
+        CPU conduits for WAN and LAN.
   endif
 endef
 

@@ -1333,6 +1333,8 @@ yt921x_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 		return 0;
 
 	mutex_lock(&priv->reg_lock);
+	if (vlan_filtering)
+		yt921x_qinq_mc_prune_port(priv, port);
 	do {
 		if (priv->tag_8021q) {
 			res = yt921x_8021q_filtering(priv, port, vlan_filtering,
@@ -1838,6 +1840,8 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		do_flush = true;
 	}
 	if (flags.mask & BR_ISOLATED) {
+		if (flags.val & BR_ISOLATED)
+			yt921x_qinq_mc_prune_port(priv, port);
 		pp->isolated = flags.val & BR_ISOLATED;
 		do_flush = true;
 	}
@@ -1950,6 +1954,10 @@ yt921x_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 
 	if (dsa_is_cpu_port(ds, port))
 		return;
+
+	mutex_lock(&priv->reg_lock);
+	yt921x_qinq_mc_prune_port(priv, port);
+	mutex_unlock(&priv->reg_lock);
 
 	if (priv->tag_8021q)
 		dsa_tag_8021q_bridge_leave(ds, port, bridge);

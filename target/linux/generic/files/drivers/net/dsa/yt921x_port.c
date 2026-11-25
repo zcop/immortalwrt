@@ -191,6 +191,8 @@ yt921x_dsa_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
 		   dp && (dp->learning || dsa_is_cpu_port(ds, port));
 
 	mutex_lock(&priv->reg_lock);
+	if (state != BR_STATE_FORWARDING)
+		yt921x_qinq_mc_prune_port(priv, port);
 	do {
 		res = yt921x_reg_update_bits(priv, YT921X_STPn(0), mask, ctrl);
 		if (res)

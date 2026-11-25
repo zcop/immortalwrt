@@ -285,6 +285,7 @@ void yt921x_dsa_port_disable(struct dsa_switch *ds, int port)
 	cancel_delayed_work_sync(&priv->ports[port].mib_read);
 
 	mutex_lock(&priv->reg_lock);
+	yt921x_qinq_mc_prune_port(priv, port);
 	do {
 		res = yt921x_stp_encode_state(port, BR_STATE_BLOCKING, &stp_ctrl);
 		if (res)

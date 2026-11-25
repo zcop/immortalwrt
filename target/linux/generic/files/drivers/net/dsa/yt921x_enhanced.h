@@ -1245,6 +1245,7 @@ enum yt921x_fdb_entry_status {
 #define YT921X_ACL_BLK_NUM	48
 /* Reserved for CPU-originated QinQ steering; tc must skip this block. */
 #define YT921X_QINQ_ACL_BLOCK		(YT921X_ACL_BLK_NUM - 1)
+#define YT921X_QINQ_MC_ACL_BLOCK		(YT921X_QINQ_ACL_BLOCK - 1)
 #define YT921X_ACL_ENT_PER_BLK	8
 #define YT921X_ACL_NUM		(YT921X_ACL_BLK_NUM * YT921X_ACL_ENT_PER_BLK)
 #define YT921X_UDF_NUM		8
@@ -1404,6 +1405,9 @@ struct yt921x_priv {
 	/* Immutable experiment selection; original transport is the default. */
 	bool tag_8021q;
 	bool qinq;
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_QINQ_MC)
+	struct yt921x_qinq_mc *qinq_mc;
+#endif
 	bool bridge_vlan_fault[YT921X_PORT_NUM];
 	bool bridge_vlan_filtering[YT921X_PORT_NUM];
 	u16 tag_8021q_pvid[YT921X_PORT_NUM];
