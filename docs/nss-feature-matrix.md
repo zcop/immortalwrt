@@ -4,6 +4,10 @@ Reviewed: 2026-11-25. Hardware evidence covers Xiaomi CR8812DX with YT9215S
 and Redmi AX3000 with QCA8337. Both use IPQ5018/QCN6122, native Qosmio NSS,
 firmware 12.2, LOW NSS memory and the 256 MiB ath11k allocation profiles.
 
+The daily-use NSS baseline is **DONE** for the tested CR881x and AX3000
+home-router profiles. Normal development and release builds use `master`.
+Future NSS experiments use `nss-experiment`.
+
 This table describes this tree's implementation and recorded device tests.
 Results span several images; they are not a complete retest of the latest
 commit or a long-term reliability qualification.
@@ -94,7 +98,7 @@ ports, and maximum tagged-PPPoE throughput remain unvalidated on hardware.
 | --- | --- | --- |
 | NSS L2 bridge acceleration | Partial: one open 5 GHz AP client ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and paced WebRTC UDP confirmed in both directions on WAN and LAN3 conduits. WAN UDP payload and MAC-header checks span separate trials; LAN3 checks pass together. | Partial: 5 GHz AP ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and UDP on WAN and LAN conduits confirmed in both directions |
 | L2 bridge policy compatibility | Confirmed on WAN and LAN3 conduits with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated. | Confirmed on LAN conduit with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated |
-| Routed IPv4 IPTV via NSS | Partial. One stream over native WAN reached two subscribed wired receivers. Receiver leave, rejoin and final NSS rule withdrawal passed. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
+| Routed IPv4 IPTV via NSS | Experimental on `nss-experiment`. One stream over native WAN reached two wired receivers. Leave, rejoin and final NSS rule withdrawal passed. Routed IPTV on `master` uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
 | NSS WAN QoS | Confirmed simultaneous upload and download shaping for accelerated IPv4 TCP on native WAN, WAN VLAN35, and single-session PPPoE untagged or over VLAN35/4094. Native WAN loaded latency improved. | Confirmed simultaneous upload and download shaping for IPv4 TCP on native WAN, WAN VLAN 35, and single-session PPPoE over VLAN 35. Untagged PPPoE download also passed with NSS CoDel. |
 | TUNIPIP6 / TUN6RD / GRE / L2TPv2 / PPTP / VXLAN | Excluded by current hierarchy mapping; no device acceptance | Excluded by current hierarchy mapping; no device acceptance |
 | MAP-T | Disabled, unvalidated | Disabled, unvalidated |
@@ -124,13 +128,14 @@ daemon. The downstream is one VLAN-unaware wired bridge with IGMPv2
 snooping and a local querier. Linux supplies the receiver set and the
 switch driver supplies the QinQ tags for one NSS output.
 
-On CR881x, `CONFIG_DSA_YT921X_QINQ_MULTICAST=y` passes `qinq_multicast=1`
-when the driver loads. It reserves ACL block 46 for up to two IPv4 groups
-and leaves the ordinary QinQ steering rules in block 47. Each rule matches
-CPU8, private S-VID 4000, the native bridge C-VID and the full IPv4 group
-address. The driver verifies the destination bitmap and publishes the path
-only for the complete receiver set. Membership or policy changes invalidate
-the path and trigger reconciliation. Extra groups use Linux forwarding.
+On `nss-experiment`, CR881x builds with `CONFIG_DSA_YT921X_QINQ_MULTICAST=y`
+pass `qinq_multicast=1` when the driver loads. This reserves ACL block 46 for
+up to two IPv4 groups and leaves the ordinary QinQ steering rules in block 47.
+Each rule matches CPU8, private S-VID 4000, the native bridge C-VID and the
+full IPv4 group address. The driver verifies the destination bitmap and
+publishes the path only for the complete receiver set. Membership or policy
+changes invalidate the path and trigger reconciliation. Extra groups use Linux
+forwarding.
 The default profile leaves the experimental backend disabled.
 
 The CR881x check used `igmpproxy` and the default ECM policy. Exact ECM
@@ -219,7 +224,7 @@ concurrent PPPoE sessions under shaping remain unvalidated.
 | Customer VLAN membership, PVID and tagged/untagged egress | Confirmed in the tested matrix | Confirmed, including withdrawal/re-add and filtering transitions |
 | FDB/MDB forwarding domains | Confirmed in the tested matrix | Confirmed after the bridge-database isolation fix, including two separate bridges |
 | Same-switch bridged IPTV from WAN to TV ports | Unvalidated | Unvalidated |
-| Switch replication of CPU-injected QinQ multicast | Confirmed for one accelerated IPv4 stream to LAN1 and LAN3. The switch delivered one untagged copy per subscribed port during steady forwarding. | An exact ACL bitmap replicated QinQ frames from both host injection and NSS. Changing the bitmap changed the receivers under the same NSS rule. Ordinary MDB lookup did not forward the tested CPU frames. |
+| Switch replication of CPU-injected QinQ multicast | Confirmed on `nss-experiment` for one accelerated IPv4 stream to LAN1 and LAN3. The switch delivered one untagged copy per subscribed port during steady forwarding. | An exact ACL bitmap replicated QinQ frames from both host injection and NSS. Changing the bitmap changed the receivers under the same NSS rule. Ordinary MDB lookup did not forward the tested CPU frames. |
 | STP/MST under the QinQ profile | Confirmed in the tested matrix | Unvalidated |
 | Hardware ingress ACL/policing, mirroring and TBF shaping | Selected paths confirmed | Comparable QinQ control coverage unvalidated; transport ACLs alone do not establish it |
 | Strict-priority / weighted contention | Acceptance incomplete | Unvalidated |
