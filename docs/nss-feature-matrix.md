@@ -312,10 +312,16 @@ modules require the repository produced for the matching firmware build;
 `CONFIG_VERSION_REPO` selects a self-hosted build repository. Optional extra
 URLs belong in `/etc/apk/repositories.d/customfeeds.list`.
 
-For release builds, refresh the dashboard/theme feed after selecting the
-profile and before compiling. This also regenerates dependencies and cleans
-the two UI packages. The record pins their source revision and versions for
-the release. A reused build tree needs this step for each new release.
+For every release, confirm the intended custom-app changes have been committed
+and pushed to the branches configured in `feeds.conf` or `feeds.conf.default`.
+Run the feed update and install commands above in the checkout that will build
+the images, even when reusing its build output. Check the selected apps and
+their source revisions against the intended release.
+
+After selecting the profile and before compiling, prepare the dashboard and
+theme packages. This regenerates dependencies and cleans their build output.
+Keep the recorded source revision and package versions with the build's
+`feeds.buildinfo`.
 
 ```sh
 python3 scripts/release-apps.py prepare --record tmp/release-apps.json &&

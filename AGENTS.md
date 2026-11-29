@@ -1,5 +1,14 @@
 # AGENTS.md
 
+## Firmware releases
+
+Before every release build, confirm the intended custom-app changes are committed
+and pushed to the branches configured in `feeds.conf` or `feeds.conf.default`.
+In the actual build checkout, run `./scripts/feeds update -a` and
+`./scripts/feeds install -a`, including when reusing a build tree. Follow the
+[NSS release build steps](docs/nss-feature-matrix.md#building-nss-images) to
+prepare the UI packages and verify each image's manifest before publishing.
+
 ## Scope
 This file tracks major vendor `1806_SDK` switch features outside ACL that still
 exceed the current Linux `yt921x` driver surface.
