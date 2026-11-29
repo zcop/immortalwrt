@@ -133,6 +133,7 @@ remained NSS-accelerated.
 | --- | --- | --- |
 | NSS L2 bridge acceleration | Partial: one open 5 GHz AP client ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and paced WebRTC UDP confirmed in both directions on WAN and LAN3 conduits. WAN UDP payload and MAC-header checks span separate trials; LAN3 checks pass together. | Partial: 5 GHz AP ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and UDP on WAN and LAN conduits confirmed in both directions |
 | L2 bridge policy compatibility | Confirmed on WAN and LAN3 conduits with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated. | Confirmed on LAN conduit with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated |
+| Active ECM rules when a native bridge port is disabled | Dedicated port-state transition with active rules remains unvalidated. | Disabling WAN or LAN2 in the tested Wi-Fi bridge retired active IPv4 and IPv6 rules. IPv6 peer probes stopped and recovered after restoring forwarding. |
 | Routed IPv4 IPTV via NSS | Experimental on `nss-experiment`. One stream over native WAN reached two wired receivers. Leave, rejoin and final NSS rule withdrawal passed. Routed IPTV on `master` uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
 | NSS WAN QoS | Confirmed simultaneous upload and download shaping for accelerated IPv4 TCP on native WAN, WAN VLAN35, and single-session PPPoE untagged or over VLAN35/4094. Native WAN loaded latency improved. | Confirmed simultaneous upload and download shaping for IPv4 TCP on native WAN, WAN VLAN 35, and single-session PPPoE over VLAN 35. Untagged PPPoE download also passed with NSS CoDel. |
 | TUNIPIP6 / TUN6RD / GRE / L2TPv2 / PPTP / VXLAN | Excluded by current hierarchy mapping; no device acceptance | Excluded by current hierarchy mapping; no device acceptance |
@@ -258,11 +259,26 @@ concurrent PPPoE sessions under shaping remain unvalidated.
 | LAN-to-LAN hardware switching | Confirmed | Confirmed, including customer VLAN35 switching near 1 Gbps |
 | Customer VLAN membership, PVID and tagged/untagged egress | Confirmed in the tested matrix | Confirmed, including withdrawal/re-add and filtering transitions |
 | FDB/MDB forwarding domains | Confirmed in the tested matrix | Confirmed after the bridge-database isolation fix, including two separate bridges |
+| CPU-originated QinQ traffic without a steering match | Dropped in the tested invalid-tag and wrong-conduit cases. | The default CPU rule selects an empty destination. Wrong-port SVID and withdrawn customer membership cases are covered. |
 | Same-switch bridged IPTV from WAN to TV ports | Unvalidated | Unvalidated |
 | Switch replication of CPU-injected QinQ multicast | Confirmed on `nss-experiment` for one accelerated IPv4 stream to LAN1 and LAN3. The switch delivered one untagged copy per subscribed port during steady forwarding. | An exact ACL bitmap replicated QinQ frames from both host injection and NSS. Changing the bitmap changed the receivers under the same NSS rule. Ordinary MDB lookup did not forward the tested CPU frames. |
-| STP/MST under the QinQ profile | Confirmed in the tested matrix | Unvalidated |
+| Switch STP/MST forwarding under QinQ | CIST blocking and per-VLAN MST blocking confirmed. | Full STP convergence and per-VLAN MST remain unvalidated. The native bridge port-state test above covers ECM teardown and peer delivery. |
 | Hardware ingress ACL/policing, mirroring and TBF shaping | Selected paths confirmed | Comparable QinQ control coverage unvalidated; transport ACLs alone do not establish it |
 | Strict-priority / weighted contention | Acceptance incomplete | Unvalidated |
+
+The YT9215S has 48 ACL blocks of eight slots each. Native QinQ reserves block
+47 for its four steering rules, leaving 376 slots. On `nss-experiment`, the
+opt-in CR881x routed IPTV backend reserves a second block. A rule that needs
+several slots must fit in one block. The allocator returns `ENOSPC` when it cannot
+fit the rule. Live full-table testing remains open. The QCA8337 uses a
+separate allocation for [CPU steering and customer VLAN rows](ax3000/qinq-bringup.md#switch-programming).
+
+The shared QinQ switchdev handler blocks new lookups and requests ECM
+invalidation on port VLAN removal. On CR881x beta r5, removing LAN3's tagged
+VLAN 35 membership retired the active routed IPv4 UDP rule and stopped
+delivery from the wired WAN peer while the bridge VLAN upper stayed up.
+Re-adding the membership restored delivery and created a new accelerated
+rule for the same flow. The active routed flow test remains open on AX3000.
 
 The full [YT921x driver inventory](../README.yt921x.md) covers additional
 switch features. Its DONE baseline does not imply every NSS/QinQ combination
@@ -271,11 +287,12 @@ captures alone cannot measure all offloaded traffic.
 
 ## Remaining qualification and references
 
-Dual-radio peak capacity, larger client counts on both devices, roaming,
-repeated boot cycles and long-duration memory testing remain open. QCA
-bridge-domain checks cover bounded packet/routing cases; cold-boot and
-endurance qualification remain incomplete. A common feature table does not imply identical
-peak rates, advanced switch controls or complete recovery coverage.
+Dual-radio peak capacity, larger client counts on both devices, 802.11r
+handoff and long-duration memory testing remain open. Single cold and warm
+starts passed in the tested configurations. CR881x on beta r5 recovered SSH,
+all eight expected QinQ nodes and NSS-accelerated IPv4 UDP between wired
+LAN and WAN peers after five consecutive warm reboots. Repeated warm reboots
+and a cold start with a VLAN-aware bridge remain open on AX3000.
 
 - CR881x: [NSS feature details](cr881x/nss-feature-matrix.md),
   [Wi-Fi coverage](cr881x/nss-qosmio-wifi.md),
