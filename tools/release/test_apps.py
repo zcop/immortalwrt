@@ -30,10 +30,14 @@ class ReleaseApps(unittest.TestCase):
         self.commit(self.upstream)
         self.feed.parent.mkdir(parents=True)
         self.command('git', 'clone', '-q', str(self.upstream), str(self.feed))
+        backend = self.root / 'feeds/zcore'
+        self.command('git', 'init', '-q', str(backend))
+        self.write_recipe(backend, 'zcore', '0.3.0')
+        self.commit(backend)
         self.write_recipe(self.upstream, 'luci-app-zcop-dashboard', '0.8.7')
         self.commit(self.upstream)
         (self.root / '.config').write_text(
-            'CONFIG_PACKAGE_luci-app-zcop-dashboard=y\nCONFIG_PACKAGE_luci-theme-zcop=y\n')
+            'CONFIG_ZCOP_DASHBOARD=y\nCONFIG_PACKAGE_luci-app-zcop-dashboard=y\nCONFIG_PACKAGE_luci-theme-zcop=y\n')
         (self.root / 'scripts').mkdir()
         self.executable(self.root / 'scripts/feeds', '''#!/usr/bin/env python3
 import os, subprocess, sys
@@ -45,7 +49,8 @@ with (root / 'calls').open('a') as output:
 if sys.argv[1] == 'update':
     if os.environ.get('RELEASE_TEST_FAIL_UPDATE'):
         sys.exit(1)
-    subprocess.run(['git', '-C', str(root / 'feeds/zcoptheme'), 'pull', '--ff-only'], check=True)
+    if sys.argv[2] == 'zcoptheme':
+        subprocess.run(['git', '-C', str(root / 'feeds/zcoptheme'), 'pull', '--ff-only'], check=True)
 ''')
         (self.base / 'bin').mkdir()
         self.executable(self.base / 'bin/make', '''#!/usr/bin/env python3
@@ -84,12 +89,12 @@ with (Path.cwd() / 'calls').open('a') as output:
 
     def manifest(self, version='0.8.7-r1'):
         path = self.base / 'firmware.manifest'
-        path.write_text(f'luci-app-zcop-dashboard - {version}\nluci-theme-zcop - 0.1.14-r1\n')
+        path.write_text(f'luci-app-zcop-dashboard - {version}\nluci-theme-zcop - 0.1.14-r1\nzcore - 0.3.0-r1\n')
         return path
 
     def test_refreshes_cached_feed_and_cleans_app_packages(self):
         self.run_script('prepare')
-        state = json.loads(self.record.read_text())
+        state = json.loads(self.record.read_text())['feeds']['zcoptheme']
         self.assertEqual(state['versions']['luci-app-zcop-dashboard'], '0.8.7-r1')
         self.assertEqual(state['revision'], self.command('git', '-C', str(self.upstream), 'rev-parse', 'HEAD').strip())
         calls = (self.root / 'calls').read_text()
@@ -113,14 +118,47 @@ with (Path.cwd() / 'calls').open('a') as output:
         path = self.manifest()
         path.write_text('luci-theme-zcop - 0.1.14-r1\n')
         result = self.run_script('check', '--manifest', str(path), success=False)
-        self.assertIn('luci-app-zcop-dashboard missing', result.stderr)
+        self.assertIn('missing luci-app-zcop-dashboard', result.stderr)
 
-    def test_profiles_without_zcop_apps_are_supported(self):
+    def test_default_public_build_needs_only_luci(self):
+        (self.root / 'feeds').rename(self.base / 'unused-feeds')
+        (self.root / '.config').write_text('CONFIG_PACKAGE_luci-base=y\nCONFIG_PACKAGE_luci-theme-bootstrap=y\n')
         self.run_script('prepare')
-        (self.root / '.config').write_text('# CONFIG_PACKAGE_luci-app-zcop-dashboard is not set\n')
-        path = self.manifest()
-        path.write_text('kernel - 6.18.60\n')
+        self.assertEqual((self.root / 'calls').read_text(), 'make defconfig\n')
+        path = self.base / 'public.manifest'
+        path.write_text('luci-base - 1\nluci-theme-bootstrap - 1\n')
         self.run_script('check', '--manifest', str(path))
+        path.write_text(path.read_text() + 'zcore - 1\n')
+        self.run_script('check', '--manifest', str(path), success=False)
+
+    def test_public_switch_replaces_private_package_selections(self):
+        self.run_script('prepare')
+        config = self.root / '.config'
+        config.write_text(config.read_text().replace('CONFIG_PACKAGE_zcore=y', 'CONFIG_PACKAGE_zcore=m'))
+        self.run_script('prepare', '--edition', 'public')
+        lines = config.read_text().splitlines()
+        self.assertNotIn('CONFIG_ZCOP_DASHBOARD=y', lines)
+        for package in ('zcore', 'luci-app-zcop-dashboard', 'luci-theme-zcop'):
+            self.assertIn(f'# CONFIG_PACKAGE_{package} is not set', lines)
+            self.assertFalse(any(line.startswith(f'CONFIG_PACKAGE_{package}=') for line in lines))
+        for package in ('luci-base', 'luci-theme-bootstrap'):
+            self.assertIn(f'CONFIG_PACKAGE_{package}=y', lines)
+
+    def test_private_profile_drives_prepare_and_check(self):
+        config = self.root / '.config'
+        config.write_text('CONFIG_ZCOP_DASHBOARD=y\n')
+        self.run_script('prepare')
+        self.assertEqual(json.loads(self.record.read_text())['edition'], 'private')
+        self.assertIn('CONFIG_ZCOP_DASHBOARD=y', config.read_text().splitlines())
+        self.run_script('check', '--manifest', str(self.manifest()))
+
+    def test_private_backend_is_selected_and_required(self):
+        self.run_script('prepare')
+        self.assertIn('CONFIG_PACKAGE_zcore=y', (self.root / '.config').read_text().splitlines())
+        path = self.manifest()
+        path.write_text(path.read_text().split('zcore - ')[0])
+        result = self.run_script('check', '--manifest', str(path), success=False)
+        self.assertIn('missing zcore', result.stderr)
 
     def test_feed_changes_after_preparation_are_rejected(self):
         self.run_script('prepare')

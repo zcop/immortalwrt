@@ -106,11 +106,10 @@ jobs:
       - name: Apply Device Configuration
         run: |
           cp "configs/${{ matrix.config }}.config" .config
-          make defconfig
 
-      - name: Prepare Current Dashboard and Theme
+      - name: Prepare Public LuCI Configuration
         run: |
-          python3 scripts/release-apps.py prepare --record "$RUNNER_TEMP/release-apps.json"
+          python3 scripts/release-apps.py prepare --edition public --record "$RUNNER_TEMP/release-apps.json"
 
       - name: Download Package Sources
         run: |
@@ -120,9 +119,9 @@ jobs:
         run: |
           make -j"$(nproc)" || make -j1 V=s
 
-      - name: Verify Bundled Dashboard and Theme
+      - name: Verify Public Image Packages
         run: |
-          python3 scripts/release-apps.py check --record "$RUNNER_TEMP/release-apps.json" \
+          python3 scripts/release-apps.py check --edition public --record "$RUNNER_TEMP/release-apps.json" \
             --manifest bin/targets/*/*/*.manifest
 
       - name: Upload Firmware Artifacts

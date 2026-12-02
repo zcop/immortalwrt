@@ -23,6 +23,13 @@ config HOST_OS_MACOS
 
 source "target/Config.in"
 
+config ZCOP_DASHBOARD
+	bool "Build with the private Zcop dashboard"
+	help
+	  Use the Zcop theme, dashboard and Zcore backend for a release build.
+	  Configure the zcoptheme and zcore feeds locally before enabling this.
+	  Leave disabled for a public LuCI Bootstrap release.
+
 source "config/Config-images.in"
 
 source "config/Config-build.in"

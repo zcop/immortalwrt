@@ -307,13 +307,14 @@ The example uses the [CR881x profile](../configs/xiaomi_cr881x_nss_qosmio.config
 For AX3000, use the [AX3000 profile](../configs/redmi_ax3000_nss.config).
 The feed update applies the repository's NSS patches automatically.
 
+Public releases use the shared profiles and the default feeds. They include
+LuCI with the Bootstrap theme. In a fresh checkout, run:
+
 ```sh
 ./scripts/feeds update -a &&
 ./scripts/feeds install -a &&
 cp configs/xiaomi_cr881x_nss_qosmio.config .config &&
-make defconfig &&
-grep -x 'CONFIG_NSS_FIRMWARE_VERSION_12_2=y' .config &&
-make
+make release
 ```
 
 IPQ50xx builds that enable NSS default to the tested firmware **12.2**.
@@ -329,25 +330,35 @@ modules require the repository produced for the matching firmware build;
 `CONFIG_VERSION_REPO` selects a self-hosted build repository. Optional extra
 URLs belong in `/etc/apk/repositories.d/customfeeds.list`.
 
-For every release, confirm the intended custom-app changes have been committed
-and pushed to the branches configured in `feeds.conf` or `feeds.conf.default`.
-Run the feed update and install commands above in the checkout that will build
-the images, even when reusing its build output. Check the selected apps and
-their source revisions against the intended release.
+### Private releases
 
-After selecting the profile and before compiling, prepare the dashboard and
-theme packages. This regenerates dependencies and cleans their build output.
-Keep the recorded source revision and package versions with the build's
-`feeds.buildinfo`.
+Use a separate build checkout with the same device profile. In that checkout,
+copy `feeds.conf.default` to the build-local `feeds.conf` and append these two
+lines, substituting absolute paths to clean Git checkouts of the private feeds:
 
-```sh
-python3 scripts/release-apps.py prepare --record tmp/release-apps.json &&
-make &&
-python3 scripts/release-apps.py check --record tmp/release-apps.json \
-  --manifest bin/targets/qualcommax/ipq50xx/*.manifest
+```text
+src-link zcoptheme /absolute/path/to/luci-theme-zcop
+src-link zcore /absolute/path/to/zcore
 ```
 
-For both profiles in one release, retain the same app record and verify each
-profile's manifest with its corresponding `.config`. The check rejects stale
-or missing selected packages and feed changes after preparation. Commit-pinned
-feeds continue to follow their configured revisions.
+Save `CONFIG_ZCOP_DASHBOARD=y` in your private device profile, or enable
+**Build with the private Zcop dashboard** in `make menuconfig`. Build with
+the desired revisions checked out in both feeds:
+
+```sh
+./scripts/feeds update -a &&
+./scripts/feeds install -a &&
+cp /path/to/private-device.config .config &&
+make release
+```
+
+Automation can use `make release` with either saved profile. An unset or
+disabled `CONFIG_ZCOP_DASHBOARD` selects the public edition. Plain `make`
+also starts a release build when the private option is enabled. An explicit
+`zcop_dashboard=Y` or `N` overrides the profile and saves that choice in
+the working `.config`. Use `make release-config` to apply the selection
+without compiling.
+
+Private preparation selects and cleans the Zcop theme, dashboard and Zcore
+backend. The manifest check verifies their versions and both feed revisions.
+Keep the release record with the build's `feeds.buildinfo`.

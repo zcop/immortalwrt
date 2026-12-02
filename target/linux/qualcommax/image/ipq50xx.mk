@@ -332,7 +332,7 @@ define Device/redmi_ax3000
 		-ath11k-firmware-ipq5018 \
 		-dnsmasq-full dnsmasq \
 		kmod-dsa-qca8k \
-		luci-theme-zcop luci-app-zcop-dashboard luci-app-cr881x-wan-mode \
+		luci-light \
 		-automount \
 		-kmod-usb3 -kmod-usb-dwc3 -kmod-usb-dwc3-qcom \
 		-kmod-usb-storage -kmod-usb-storage-uas \
@@ -371,9 +371,8 @@ define Device/xiaomi_cr881x
 	DEVICE_PACKAGES := ipq-wifi-xiaomi_cr881x ath11k-firmware-ipq5018-qcn6122 \
 		-ath11k-firmware-ipq5018 \
 		-dnsmasq-full dnsmasq \
-		ethtool ip-full tcpdump phytool mii-tool luci-app-portstatus \
+		ethtool ip-full tcpdump phytool mii-tool luci-light luci-app-portstatus \
 		autocore \
-		luci-app-cr881x-yt921x-qos luci-app-cr881x-wan-mode \
 		kmod-net-dsa kmod-dsa-yt921x \
 		-automount \
 		-kmod-usb3 -kmod-usb-dwc3 -kmod-usb-dwc3-qcom \

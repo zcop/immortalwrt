@@ -20,6 +20,30 @@ export ORIG_PATH:=$(if $(ORIG_PATH),$(ORIG_PATH),$(PATH))
 export PATH:=$(if $(STAGING_DIR),$(abspath $(STAGING_DIR)/../host/bin),$(TOPDIR)/staging_dir/host/bin):$(PATH)
 
 ifneq ($(OPENWRT_BUILD),1)
+  # Route private profiles and explicit release switches through preparation.
+  ifneq ($(origin zcop_dashboard),undefined)
+    .DEFAULT_GOAL := release
+  else ifeq ($(shell grep -sx 'CONFIG_ZCOP_DASHBOARD=y' .config),CONFIG_ZCOP_DASHBOARD=y)
+    .DEFAULT_GOAL := release
+  endif
+  ifeq ($(zcop_dashboard),Y)
+    release_args := --edition private
+  else ifeq ($(zcop_dashboard),N)
+    release_args := --edition public
+  else ifneq ($(origin zcop_dashboard),undefined)
+    $(error zcop_dashboard must be Y or N)
+  endif
+
+  release_apps = python3 scripts/release-apps.py
+  release_args += --record tmp/release-apps.json
+  .PHONY: release-config release
+  release-config:
+	OPENWRT_BUILD= $(release_apps) prepare $(release_args)
+
+  release: release-config
+	+$(MAKE) OPENWRT_BUILD= world
+	$(release_apps) check $(release_args) --manifest bin/targets/qualcommax/ipq50xx/*.manifest
+
   _SINGLE=export MAKEFLAGS=$(space);
 
   override OPENWRT_BUILD=1
