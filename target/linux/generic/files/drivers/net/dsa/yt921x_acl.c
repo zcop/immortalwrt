@@ -1325,7 +1325,6 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 	struct dsa_port *to_dp;
 	bool mirror_seen = false;
 	bool trap_seen = false;
-	bool police_seen = false;
 	bool dscp_seen = false;
 	bool dscp_ipv4_seen = false;
 	bool dscp_ipv6_seen = false;
@@ -1364,25 +1363,14 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 	flow_action_for_each(i, act, &rule->action) {
 		switch (act->id) {
 		case FLOW_ACTION_ACCEPT:
-			/* Match + no punitive action = permit/pass. */
-			break;
+			goto actions_done;
 		case FLOW_ACTION_DROP:
 			action[0] |= YT921X_ACL_ACTa_METER_EN;
 			action[0] |= FIELD_PREP(YT921X_ACL_ACTa_METER_ID_M,
 						YT921X_ACL_METER_ID_BLACKHOLE);
 			group[0].meter_id = YT921X_ACL_METER_ID_BLACKHOLE;
-			break;
+			goto actions_done;
 		case FLOW_ACTION_TRAP:
-			if (police_seen) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "Trap cannot be combined with police");
-				return -EOPNOTSUPP;
-			}
-			if ((action[2] & YT921X_ACL_ACTc_REDIR_EN) && !trap_seen) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "Trap cannot be combined with redirect");
-				return -EOPNOTSUPP;
-			}
 			action[2] &= ~(YT921X_ACL_ACTc_REDIR_M |
 				       YT921X_ACL_ACTc_REDIR_DPORTS_M);
 			action[2] |= YT921X_ACL_ACTc_REDIR_EN;
@@ -1404,14 +1392,13 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 				group[0].meter_id = YT921X_ACL_METER_ID_BLACKHOLE;
 			}
 			trap_seen = true;
-			break;
+			goto actions_done;
 		case FLOW_ACTION_REDIRECT:
 #ifdef FLOW_ACTION_REDIRECT_INGRESS
 		case FLOW_ACTION_REDIRECT_INGRESS:
 #endif
-			if (trap_seen) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "Redirect cannot be combined with trap");
+			if (i + 1 != rule->action.num_entries) {
+				NL_SET_ERR_MSG_MOD(extack, "Action after redirect is unsupported");
 				return -EOPNOTSUPP;
 			}
 			to_dp = dsa_port_from_netdev(act->dev);
@@ -1472,14 +1459,6 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 			action[1] |= YT921X_ACL_ACTb_PRIO(act->priority);
 			break;
 		case FLOW_ACTION_POLICE:
-			if (trap_seen ||
-			    ((action[2] & YT921X_ACL_ACTc_REDIR_EN) &&
-			     (action[2] & YT921X_ACL_ACTc_REDIR_M) ==
-				     YT921X_ACL_ACTc_REDIR_TRAP)) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "Trap cannot be combined with police");
-				return -EOPNOTSUPP;
-			}
 			if (act->police.peakrate_bytes_ps || act->police.avrate ||
 			    act->police.overhead) {
 				NL_SET_ERR_MSG_MOD(extack,
@@ -1493,8 +1472,8 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 				return -EOPNOTSUPP;
 			}
 			action[0] |= YT921X_ACL_ACTa_METER_EN;
-			police_seen = true;
-			break;
+			/* Both supported police outcomes (drop/ok) terminate. */
+			goto actions_done;
 		case FLOW_ACTION_MANGLE: {
 			u8 dscp;
 			bool is_ipv4;
@@ -1677,6 +1656,7 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 		}
 	}
 
+actions_done:
 	if (csum_seen) {
 		if (!dscp_seen) {
 			NL_SET_ERR_MSG_MOD(extack,
@@ -2219,7 +2199,6 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 	unsigned int udfs_cnt = 0;
 	u32 meter_id = YT921X_ACL_METER_ID_INVALID;
 	bool mirror_prepared = false;
-	bool police_seen = false;
 	unsigned int size;
 	int i;
 	int res;
@@ -2269,15 +2248,11 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		group[0].action[2], group[0].flow_stats_id);
 
 	flow_action_for_each(i, act, &rule->action) {
+		if (act->id == FLOW_ACTION_ACCEPT || act->id == FLOW_ACTION_DROP ||
+		    act->id == FLOW_ACTION_TRAP)
+			break;
 		if (act->id != FLOW_ACTION_POLICE)
 			continue;
-
-		if (police_seen) {
-			NL_SET_ERR_MSG_MOD(cls->common.extack,
-					   "Multiple police actions are not supported");
-			res = -EOPNOTSUPP;
-			goto out_cleanup;
-		}
 
 		res = yt921x_acl_meter_alloc(priv, &meter_id);
 		if (res) {
@@ -2299,7 +2274,7 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		group[0].action[0] |= FIELD_PREP(YT921X_ACL_ACTa_METER_ID_M,
 						 meter_id);
 		group[0].meter_id = meter_id;
-		police_seen = true;
+		break;
 	}
 
 	if (group[0].mirror_en) {

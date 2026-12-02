@@ -183,6 +183,7 @@ struct flow_cls_offload {
 
 enum {
 	FLOW_ACTION_POLICE = 1,
+	FLOW_ACTION_ACCEPT,
 	FLOW_ACTION_DROP,
 	FLOW_ACTION_TRAP,
 };
@@ -416,8 +417,7 @@ yt921x_acl_flow_stats_free(struct yt921x_priv *priv, u32 flow_stats_id)
 static int encode_terminal_action(struct yt921x_priv *priv,
 				  struct yt921x_acl_entry *group, int port, int id)
 {
-	struct netlink_ext_ack error = {0}, *extack = &error;
-	bool police_seen = false;
+
 	bool trap_seen = false;
 	u32 *action = group[0].action;
 
@@ -428,6 +428,7 @@ static int encode_terminal_action(struct yt921x_priv *priv,
 	default:
 		return -EINVAL;
 	}
+actions_done:
 	return trap_seen;
 }
 
@@ -578,6 +579,23 @@ static int test_flow_stats_alloc_failure(void)
 	return 0;
 }
 
+static int test_unreachable_police_skips_allocation(void)
+{
+	struct dsa_switch ds = {0};
+	struct flow_cls_offload cls;
+	struct netlink_ext_ack extack;
+
+	reset_state();
+	g_user_mask = BIT(1);
+	init_cls(&cls, &extack, 0x4477);
+	cls.rule.action.num_actions = 2;
+	cls.rule.action.entries[0].id = FLOW_ACTION_ACCEPT;
+	cls.rule.action.entries[1].id = FLOW_ACTION_POLICE;
+	CHECK(!yt921x_dsa_cls_flower_add(&ds, 1, &cls, true));
+	CHECK(g_add_calls == 1 && g_meter_alloc_calls == 0);
+	return 0;
+}
+
 static int test_meter_alloc_failure_cleanup(void)
 {
 	struct dsa_switch ds = {0};
@@ -683,6 +701,7 @@ int main(void)
 	    test_nonuser_port() ||
 	    test_ingress_proceeds_to_parse_and_add() ||
 	    test_flow_stats_alloc_failure() ||
+	    test_unreachable_police_skips_allocation() ||
 	    test_meter_alloc_failure_cleanup() ||
 	    test_add_failure_cleanup() ||
 	    test_trap_and_drop_encoding())
