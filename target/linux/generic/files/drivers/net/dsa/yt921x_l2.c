@@ -1787,7 +1787,6 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		    struct switchdev_brport_flags flags)
 {
 	struct yt921x_port *pp = &priv->ports[port];
-	bool refresh_flood;
 	bool refresh_mcast_policy;
 	bool do_flush;
 	u32 mask;
@@ -1813,20 +1812,7 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		}
 	}
 
-	refresh_flood = false;
 	refresh_mcast_policy = false;
-	if (flags.mask & BR_FLOOD) {
-		pp->ucast_flood = flags.val & BR_FLOOD;
-		refresh_flood = true;
-	}
-	if (flags.mask & BR_MCAST_FLOOD) {
-		pp->mcast_flood = flags.val & BR_MCAST_FLOOD;
-		refresh_flood = true;
-	}
-	if (flags.mask & BR_BCAST_FLOOD) {
-		pp->bcast_flood = flags.val & BR_BCAST_FLOOD;
-		refresh_flood = true;
-	}
 	if (flags.mask & BR_MULTICAST_FAST_LEAVE) {
 		pp->mcast_fast_leave = flags.val & BR_MULTICAST_FAST_LEAVE;
 		refresh_mcast_policy = true;
@@ -1858,12 +1844,6 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		}
 	}
 
-	if (refresh_flood) {
-		res = yt921x_refresh_flood_masks_locked(priv);
-		if (res)
-			return res;
-	}
-
 	if (refresh_mcast_policy) {
 		struct dsa_switch *ds = &priv->ds;
 		struct dsa_port *dp;
@@ -1881,6 +1861,29 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 					     fast_leave);
 		if (res)
 			return res;
+	}
+
+	if (flags.mask & (BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)) {
+		bool ucast = pp->ucast_flood;
+		bool mcast = pp->mcast_flood;
+		bool bcast = pp->bcast_flood;
+
+		if (flags.mask & BR_FLOOD)
+			pp->ucast_flood = flags.val & BR_FLOOD;
+		if (flags.mask & BR_MCAST_FLOOD)
+			pp->mcast_flood = flags.val & BR_MCAST_FLOOD;
+		if (flags.mask & BR_BCAST_FLOOD)
+			pp->bcast_flood = flags.val & BR_BCAST_FLOOD;
+
+		res = yt921x_refresh_flood_masks_locked(priv);
+		if (res) {
+			pp->ucast_flood = ucast;
+			pp->mcast_flood = mcast;
+			pp->bcast_flood = bcast;
+			/* Rebuild the cached masks and repair partial writes. */
+			yt921x_refresh_flood_masks_locked(priv);
+			return res;
+		}
 	}
 
 	return 0;
