@@ -1517,6 +1517,7 @@ int yt921x_secondary_cpu_isolation_sync(struct yt921x_priv *priv,
 	u32 blocked_mask;
 	u32 allowed_mask;
 	int upstream_port;
+	int res;
 
 	if (!dsa_is_cpu_port(ds, cpu_port) ||
 	    yt921x_is_primary_cpu_port(priv, cpu_port))
@@ -1534,12 +1535,15 @@ int yt921x_secondary_cpu_isolation_sync(struct yt921x_priv *priv,
 
 	blocked_mask = yt921x_non_cpu_port_mask(priv);
 	dsa_switch_for_each_user_port(dp, ds) {
-		if (!yt921x_userport_current_cpu_port_get(priv, dp->index,
-							  &upstream_port)) {
+		res = yt921x_userport_current_cpu_port_get(priv, dp->index,
+							  &upstream_port);
+		if (!res) {
 			if (upstream_port == cpu_port)
 				blocked_mask &= ~BIT(dp->index);
 			continue;
 		}
+		if (res != -ENOENT)
+			return res;
 
 		if (dsa_upstream_port(ds, dp->index) == cpu_port)
 			blocked_mask &= ~BIT(dp->index);

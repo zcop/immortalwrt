@@ -147,7 +147,8 @@ yt921x_dsa_port_change_conduit(struct dsa_switch *ds, int port,
 	struct dsa_port *user_dp;
 	int old_cpu_port;
 	int new_cpu_port;
-	u32 val;
+	u32 user_iso, old_cpu_iso, new_cpu_iso;
+	u32 allowed;
 	int res;
 
 	if (!dsa_is_user_port(ds, port))
@@ -173,12 +174,14 @@ yt921x_dsa_port_change_conduit(struct dsa_switch *ds, int port,
 	}
 
 	mutex_lock(&priv->reg_lock);
-	res = yt921x_userport_current_cpu_port_get(priv, port, &old_cpu_port);
-	if (res) {
-		/* Fallback when hardware state is not yet canonical. */
-		old_cpu_port = dp->cpu_dp->index;
-		res = 0;
-	}
+	res = yt921x_reg_read(priv, YT921X_PORTn_ISOLATION(port), &user_iso);
+	if (res)
+		goto out_unlock;
+	old_cpu_port = dp->cpu_dp->index;
+	allowed = priv->cpu_ports_mask & ~user_iso;
+	/* On initial setup DSA may already name the requested CPU port. */
+	if (old_cpu_port == new_cpu_port && hweight16(allowed) == 1)
+		old_cpu_port = __ffs(allowed);
 
 	/* Secondary conduit receives untagged Ethernet frames. The tagger can
 	 * only steer those frames back to one user port, so reject mappings
@@ -200,34 +203,49 @@ yt921x_dsa_port_change_conduit(struct dsa_switch *ds, int port,
 		}
 	}
 
-	res = yt921x_userport_cpu_isolation_set(priv, port, new_cpu_port);
-	if (!res && new_cpu_port != old_cpu_port)
-		/* Ensure the moved user port always unblocks new CPU and blocks old
-		 * CPU explicitly, even if prior state was non-canonical.
-		 */
-		res = yt921x_reg_update_bits(priv, YT921X_PORTn_ISOLATION(port),
-					     BIT(old_cpu_port) | BIT(new_cpu_port),
-					     BIT(old_cpu_port));
+	if (old_cpu_port == new_cpu_port) {
+		res = yt921x_userport_cpu_isolation_set(priv, port, new_cpu_port);
+		goto out_unlock;
+	}
 
-	if (!res && new_cpu_port != old_cpu_port)
-		res = yt921x_reg_read(priv, YT921X_PORTn_ISOLATION(new_cpu_port),
-				      &val);
-	if (!res && new_cpu_port != old_cpu_port)
-		res = yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(new_cpu_port),
-				       val & ~BIT(port));
-	if (!res && new_cpu_port != old_cpu_port)
-		res = yt921x_reg_read(priv, YT921X_PORTn_ISOLATION(old_cpu_port),
-				      &val);
-	if (!res && new_cpu_port != old_cpu_port)
+	res = yt921x_reg_read(priv, YT921X_PORTn_ISOLATION(old_cpu_port),
+			      &old_cpu_iso);
+	if (res)
+		goto out_unlock;
+	res = yt921x_reg_read(priv, YT921X_PORTn_ISOLATION(new_cpu_port),
+			      &new_cpu_iso);
+	if (res)
+		goto out_unlock;
+
+	res = yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(port),
+			       (user_iso | priv->cpu_ports_mask | BIT(old_cpu_port)) &
+			       ~BIT(new_cpu_port));
+	if (!res)
 		res = yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(old_cpu_port),
-				       val | BIT(port));
-	if (!res && new_cpu_port != old_cpu_port)
+				       old_cpu_iso | BIT(port));
+	if (!res)
+		res = yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(new_cpu_port),
+				       new_cpu_iso & ~BIT(port));
+	if (!res)
 		res = yt921x_secondary_cpu_isolation_sync(priv, new_cpu_port);
-	if (!res && new_cpu_port != old_cpu_port)
+	if (!res)
 		res = yt921x_secondary_cpu_isolation_sync(priv, old_cpu_port);
 	if (!res)
 		res = yt921x_conduit_fdb_retarget(priv, port, old_cpu_port,
 						  new_cpu_port);
+	if (res) {
+		int restore;
+
+		restore = yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(new_cpu_port),
+					   new_cpu_iso);
+		restore |= yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(port),
+					    user_iso);
+		restore |= yt921x_reg_write(priv, YT921X_PORTn_ISOLATION(old_cpu_port),
+					    old_cpu_iso);
+		if (restore)
+			dev_err(ds->dev, "port %d failed to restore conduit isolation\n",
+				port);
+	}
 
 	/* In 802.1Q mode EXT_CPU_PORT stays disabled. Otherwise it must stay
 	 * pinned to primary_cpu_port (set once in yt921x_chip_setup_dsa).
