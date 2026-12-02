@@ -1373,6 +1373,8 @@ struct yt921x_port {
 	bool port_up;
 
 	struct delayed_work mib_read;
+	spinlock_t stats_lock;
+	struct rtnl_link_stats64 stats64;
 	struct yt921x_mib mib;
 	u64 rx_frames;
 	u64 tx_frames;

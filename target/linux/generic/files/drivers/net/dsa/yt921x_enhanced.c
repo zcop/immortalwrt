@@ -494,6 +494,7 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 		pp->mcast_flood = true;
 		pp->bcast_flood = true;
 		pp->mcast_fast_leave = false;
+		spin_lock_init(&pp->stats_lock);
 		INIT_DELAYED_WORK(&pp->mib_read, yt921x_poll_mib);
 	}
 	yt921x_fdb_sync_init(priv);

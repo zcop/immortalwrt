@@ -43,6 +43,53 @@ u64 yt921x_tbf_token_to_burst_bytes(u32 token, u8 token_level)
 	return (u64)token << (2 * (u8)token_level + 2);
 }
 
+static void yt921x_publish_stats64(struct yt921x_port *pp)
+{
+	struct rtnl_link_stats64 snapshot = {};
+	struct rtnl_link_stats64 *stats = &snapshot;
+	const struct yt921x_mib *mib = &pp->mib;
+	unsigned long flags;
+	u64 rx_fcs_bytes;
+	u64 tx_fcs_bytes;
+
+	stats->rx_length_errors = mib->rx_undersize_errors +
+				  mib->rx_fragment_errors;
+	stats->rx_over_errors = mib->rx_oversize_errors;
+	stats->rx_crc_errors = mib->rx_crc_errors;
+	stats->rx_frame_errors = mib->rx_alignment_errors;
+	/* stats->rx_fifo_errors */
+	/* stats->rx_missed_errors */
+
+	stats->tx_aborted_errors = mib->tx_aborted_errors;
+	/* stats->tx_carrier_errors */
+	stats->tx_fifo_errors = mib->tx_undersize_errors;
+	/* stats->tx_heartbeat_errors */
+	stats->tx_window_errors = mib->tx_late_collisions;
+
+	stats->rx_packets = pp->rx_frames;
+	stats->tx_packets = pp->tx_frames;
+	rx_fcs_bytes = ETH_FCS_LEN * stats->rx_packets;
+	tx_fcs_bytes = ETH_FCS_LEN * stats->tx_packets;
+	stats->rx_bytes = mib->rx_good_bytes;
+	if (stats->rx_bytes >= rx_fcs_bytes)
+		stats->rx_bytes -= rx_fcs_bytes;
+	stats->tx_bytes = mib->tx_good_bytes;
+	if (stats->tx_bytes >= tx_fcs_bytes)
+		stats->tx_bytes -= tx_fcs_bytes;
+	stats->rx_errors = stats->rx_length_errors + stats->rx_over_errors +
+			   stats->rx_crc_errors + stats->rx_frame_errors;
+	stats->tx_errors = stats->tx_aborted_errors + stats->tx_fifo_errors +
+			   stats->tx_window_errors;
+	stats->rx_dropped = mib->rx_dropped;
+	/* stats->tx_dropped */
+	stats->multicast = mib->rx_multicast;
+	stats->collisions = mib->tx_collisions;
+
+	spin_lock_irqsave(&pp->stats_lock, flags);
+	pp->stats64 = snapshot;
+	spin_unlock_irqrestore(&pp->stats_lock, flags);
+}
+
 /* Read and handle overflow of 32bit MIBs. MIB buffer must be zeroed before. */
 int yt921x_read_mib(struct yt921x_priv *priv, int port)
 {
@@ -50,14 +97,6 @@ int yt921x_read_mib(struct yt921x_priv *priv, int port)
 	struct device *dev = yt921x_dev(priv);
 	struct yt921x_mib *mib = &pp->mib;
 	int res = 0;
-
-	/* Reading of yt921x_port::mib is not protected by a lock and it's vain
-	 * to keep its consistency, since we have to read registers one by one
-	 * and there is no way to make a snapshot of MIB stats.
-	 *
-	 * Writing (by this function only) is and should be protected by
-	 * reg_lock.
-	 */
 
 	for (size_t i = 0; i < yt921x_mib_descs_count; i++) {
 		const struct yt921x_mib_desc *desc = &yt921x_mib_descs[i];
@@ -100,6 +139,8 @@ int yt921x_read_mib(struct yt921x_priv *priv, int port)
 	if (res)
 		dev_err(dev, "Failed to %s port %d: %i\n", "read stats for",
 			port, res);
+	else
+		yt921x_publish_stats64(pp);
 	return res;
 }
 
@@ -526,52 +567,11 @@ yt921x_dsa_get_stats64(struct dsa_switch *ds, int port,
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
 	struct yt921x_port *pp = &priv->ports[port];
-	struct yt921x_mib *mib = &pp->mib;
-	u64 rx_fcs_bytes;
-	u64 tx_fcs_bytes;
+	unsigned long flags;
 
-	mutex_lock(&priv->reg_lock);
-
-	/* Keep per-port traffic counters fresh for userspace readers such as
-	 * LuCI port status. Relying only on delayed polling can expose stale
-	 * values after topology/conduit changes.
-	 */
-	yt921x_read_mib(priv, port);
-
-	stats->rx_length_errors = mib->rx_undersize_errors +
-				  mib->rx_fragment_errors;
-	stats->rx_over_errors = mib->rx_oversize_errors;
-	stats->rx_crc_errors = mib->rx_crc_errors;
-	stats->rx_frame_errors = mib->rx_alignment_errors;
-	/* stats->rx_fifo_errors */
-	/* stats->rx_missed_errors */
-
-	stats->tx_aborted_errors = mib->tx_aborted_errors;
-	/* stats->tx_carrier_errors */
-	stats->tx_fifo_errors = mib->tx_undersize_errors;
-	/* stats->tx_heartbeat_errors */
-	stats->tx_window_errors = mib->tx_late_collisions;
-
-	stats->rx_packets = pp->rx_frames;
-	stats->tx_packets = pp->tx_frames;
-	rx_fcs_bytes = ETH_FCS_LEN * stats->rx_packets;
-	tx_fcs_bytes = ETH_FCS_LEN * stats->tx_packets;
-	stats->rx_bytes = mib->rx_good_bytes;
-	if (stats->rx_bytes >= rx_fcs_bytes)
-		stats->rx_bytes -= rx_fcs_bytes;
-	stats->tx_bytes = mib->tx_good_bytes;
-	if (stats->tx_bytes >= tx_fcs_bytes)
-		stats->tx_bytes -= tx_fcs_bytes;
-	stats->rx_errors = stats->rx_length_errors + stats->rx_over_errors +
-			   stats->rx_crc_errors + stats->rx_frame_errors;
-	stats->tx_errors = stats->tx_aborted_errors + stats->tx_fifo_errors +
-			   stats->tx_window_errors;
-	stats->rx_dropped = mib->rx_dropped;
-	/* stats->tx_dropped */
-	stats->multicast = mib->rx_multicast;
-	stats->collisions = mib->tx_collisions;
-
-	mutex_unlock(&priv->reg_lock);
+	spin_lock_irqsave(&pp->stats_lock, flags);
+	*stats = pp->stats64;
+	spin_unlock_irqrestore(&pp->stats_lock, flags);
 }
 
 void
