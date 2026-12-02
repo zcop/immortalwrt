@@ -74,7 +74,8 @@ yt921x_port_ctrl_apply_dt(struct yt921x_priv *priv, int port, bool allow_managed
 	if (!mask)
 		return 0;
 
-	res = yt921x_reg_update_bits(priv, YT921X_PORTn_CTRL(port), mask, val);
+	res = yt921x_reg_update_bits(priv, YT921X_PORTn_CTRL(port), mask,
+				     val & mask);
 	if (res) {
 		dev_err(dev, "Failed to apply port-ctrl override on port %d: %d\n",
 			port, res);
