@@ -397,12 +397,6 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 
 	mutex_init(&priv->reg_lock);
 
-	res = yt921x_proc_init(priv);
-	if (res) {
-		mutex_destroy(&priv->reg_lock);
-		return res;
-	}
-
 	priv->reg_ops = &yt921x_reg_ops_mdio;
 	priv->reg_ctx = mdio;
 	priv->primary_cpu_port = -1;
@@ -538,7 +532,13 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 
 	res = dsa_register_switch(ds);
 	if (res) {
-		yt921x_proc_exit(priv);
+		mutex_destroy(&priv->reg_lock);
+		return res;
+	}
+
+	res = yt921x_proc_init(priv);
+	if (res) {
+		dsa_unregister_switch(ds);
 		mutex_destroy(&priv->reg_lock);
 		return res;
 	}
