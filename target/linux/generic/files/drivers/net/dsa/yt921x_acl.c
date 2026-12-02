@@ -2046,6 +2046,9 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 			break;
 	}
 
+	priv->acl.useds[blkid] += size;
+	WARN_ON(priv->acl.useds[blkid] > YT921X_ACL_ENT_PER_BLK);
+
 	if ((group[0].action[0] & YT921X_ACL_ACTa_FLOW_STATS_EN) &&
 	    group[0].flow_stats_id != YT921X_ACL_FLOW_STATS_ID_INVALID) {
 		u8 flow_stats_id = group[0].flow_stats_id;
@@ -2066,8 +2069,6 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 			goto err_flow_stats;
 	}
 
-	priv->acl.useds[blkid] += size;
-	WARN_ON(priv->acl.useds[blkid] > YT921X_ACL_ENT_PER_BLK);
 
 	res = yt921x_acl_commit(priv, blkid, ents_mask, BIT(offset));
 	if (res)
