@@ -1755,10 +1755,11 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 }
 
 static unsigned int
-yt921x_acl_find(const struct yt921x_priv *priv, unsigned long cookie)
+yt921x_acl_find(const struct yt921x_priv *priv, int port, unsigned long cookie)
 {
 	for (unsigned int i = 0; i < YT921X_ACL_NUM; i++)
-		if (priv->acl.entries[i].cookie == cookie)
+		if (priv->acl.entries[i].cookie == cookie &&
+		    (priv->acl.entries[i].key[1] & YT921X_ACL_KEYb_SPORTn(port)))
 			return i;
 
 	return UINT_MAX;
@@ -1875,7 +1876,7 @@ yt921x_acl_commit(struct yt921x_priv *priv, unsigned int blkid, u8 ents_mask,
 }
 
 static int
-yt921x_acl_del(struct yt921x_priv *priv, unsigned long cookie,
+yt921x_acl_del(struct yt921x_priv *priv, int port, unsigned long cookie,
 	       bool *mirror_enp, u8 *mirror_to_portp)
 {
 	struct yt921x_acl_entry backup[YT921X_ACL_ENT_PER_BLK] = {};
@@ -1889,7 +1890,7 @@ yt921x_acl_del(struct yt921x_priv *priv, unsigned long cookie,
 	u8 ents_mask;
 	int res;
 
-	entid = yt921x_acl_find(priv, cookie);
+	entid = yt921x_acl_find(priv, port, cookie);
 	if (entid == UINT_MAX)
 		return -ENOENT;
 
@@ -1911,7 +1912,8 @@ yt921x_acl_del(struct yt921x_priv *priv, unsigned long cookie,
 		u32 type;
 		unsigned int udf;
 
-		if (entries[i].cookie != cookie)
+		if (entries[i].cookie != cookie ||
+		    !(entries[i].key[1] & YT921X_ACL_KEYb_SPORTn(port)))
 			continue;
 
 		type = FIELD_GET(YT921X_ACL_KEYb_TYPE_M, entries[i].key[1]);
@@ -2164,11 +2166,11 @@ yt921x_dsa_cls_flower_stats(struct dsa_switch *ds, int port,
 
 	if (!cls->cookie)
 		return -EINVAL;
-	if (!dsa_is_user_port(ds, port))
+	if (!ingress || !dsa_is_user_port(ds, port))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_lock);
-	entid = yt921x_acl_find(priv, cls->cookie);
+	entid = yt921x_acl_find(priv, port, cls->cookie);
 	if (entid == UINT_MAX) {
 		res = -ENOENT;
 		goto out_unlock;
@@ -2218,11 +2220,11 @@ yt921x_dsa_cls_flower_del(struct dsa_switch *ds, int port,
 
 	if (!cls->cookie)
 		return -EINVAL;
-	if (!dsa_is_user_port(ds, port))
+	if (!ingress || !dsa_is_user_port(ds, port))
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_lock);
-	res = yt921x_acl_del(priv, cls->cookie, &mirror_en, &mirror_to_port);
+	res = yt921x_acl_del(priv, port, cls->cookie, &mirror_en, &mirror_to_port);
 	if (!res && mirror_en)
 		yt921x_acl_mirror_put(priv, mirror_to_port);
 	mutex_unlock(&priv->reg_lock);
@@ -2267,9 +2269,9 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_lock);
-	if (yt921x_acl_find(priv, cls->cookie) != UINT_MAX) {
+	if (yt921x_acl_find(priv, port, cls->cookie) != UINT_MAX) {
 		NL_SET_ERR_MSG_MOD(cls->common.extack,
-				   "filter cookie already exists");
+				   "Filter cookie already exists on this port");
 		res = -EEXIST;
 		goto out_unlock;
 	}

@@ -295,10 +295,11 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 }
 
 static unsigned int
-yt921x_acl_find(const struct yt921x_priv *priv, unsigned long cookie)
+yt921x_acl_find(const struct yt921x_priv *priv, int port, unsigned long cookie)
 {
 	(void)priv;
 	(void)cookie;
+	(void)port;
 	g_find_calls++;
 	return UINT_MAX;
 }
