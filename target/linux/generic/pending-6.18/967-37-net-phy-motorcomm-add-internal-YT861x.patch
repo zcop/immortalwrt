@@ -1,0 +1,99 @@
+From ae0c7e8d0babb4d7b3935985a4ab2611de765ed5 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: 2026-10-09T17:59:31Z
+Subject: [PATCH] net: phy: motorcomm: Add driver entry for internal YT861x PHYs
+
+The YT921x switches integrate GbE PHYs of the YT861x family on the
+switch-internal MDIO bus exposed by the yt921x DSA driver. Add a driver
+entry for them.
+
+The PHY ID 0x01e04281 is live captured from the switch-internal MDIO
+bus. The switch SerDes PCS does follow the pattern, 0x4f51e899, though.
+
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+Reviewed-by: Andrew Lunn <andrew@lunn.ch>
+Link: https://patch.msgid.link/20261009175936.428256-3-mmyangfl@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+--- a/drivers/net/phy/motorcomm.c
++++ b/drivers/net/phy/motorcomm.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * Motorcomm 8511/8521/8522/8531/8531S/8821/8824 PHY driver.
++ * Motorcomm 8511/8521/8522/8531/8531S/861x/8821/8824 PHY driver.
+  *
+  * Author: Peter Geis <pgwipeout@gmail.com>
+  * Author: Frank <Frank.Sae@motor-comm.com>
+@@ -23,6 +23,8 @@
+ #define PHY_ID_YT8522		0x4f51e928
+ #define PHY_ID_YT8531		0x4f51e91b
+ #define PHY_ID_YT8531S		0x4f51e91a
++/* Live captured from YT921x switch internal MDIO bus */
++#define PHY_ID_INT861X		0x01e04281
+ #define PHY_ID_YT8821		0x4f51ea19
+ #define PHY_ID_YT8824		0x4f51e8b8
+ /* YT8521/YT8531S/YT8821 Register Overview
+@@ -3588,6 +3590,29 @@
+ 		yt8521_prepare_fiber_features(phydev, phydev->supported);
+ 	}
+ 	return ret;
++}
++
++/**
++ * yt861x_config_init() - apply the auto sleep setting to the PHY
++ * @phydev: a pointer to a &struct phy_device
++ *
++ * Auto sleep is enabled by default and a BMCR soft reset does not restore it,
++ * so apply the setting from config_init. It can be disabled with the
++ * "motorcomm,auto-sleep-disabled" device property.
++ *
++ * Returns: 0 or negative errno code
++ */
++static int yt861x_config_init(struct phy_device *phydev)
++{
++	bool sleep;
++
++	sleep = !device_property_read_bool(&phydev->mdio.dev,
++					   "motorcomm,auto-sleep-disabled");
++
++	return ytphy_modify_ext_with_lock(phydev,
++					 YT8521_EXTREG_SLEEP_CONTROL1_REG,
++					 YT8521_ESC1R_SLEEP_SW,
++					 sleep ? YT8521_ESC1R_SLEEP_SW : 0);
+ }
+ 
+ /**
+@@ -4663,6 +4688,15 @@
+ 		.resume		= yt8521_resume,
+ 	},
+ 	{
++		PHY_ID_MATCH_EXACT(PHY_ID_INT861X),
++		.name			= "YT861x Internal Gigabit Ethernet",
++		.flags			= PHY_IS_INTERNAL,
++		.config_init		= yt861x_config_init,
++		.soft_reset		= genphy_soft_reset,
++		.suspend		= genphy_suspend,
++		.resume			= genphy_resume,
++	},
++	{
+ 		PHY_ID_MATCH_EXACT(PHY_ID_YT8821),
+ 		.name			= "YT8821 2.5Gbps PHY",
+ 		.get_features		= yt8821_get_features,
+@@ -4698,7 +4732,7 @@
+ 
+ module_phy_driver(motorcomm_phy_drvs);
+ 
+-MODULE_DESCRIPTION("Motorcomm 8511/8521/8531/8531S/8821/8824 PHY driver");
++MODULE_DESCRIPTION("Motorcomm 8511/8521/8531/8531S/861x/8821/8824 PHY driver");
+ MODULE_AUTHOR("Peter Geis");
+ MODULE_AUTHOR("Frank");
+ MODULE_AUTHOR("Kyle");
+@@ -4710,6 +4744,7 @@
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8522) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8531) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8531S) },
++	{ PHY_ID_MATCH_EXACT(PHY_ID_INT861X) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8821) },
+ 	{ PHY_ID_MATCH_EXACT(PHY_ID_YT8824) },
+ 	{ /* sentinel */ }

@@ -70,6 +70,8 @@ Board-specific validation note:
 - Broadcast/multicast/unknown-DA storm-control feature family - DONE (live A/B/C validation confirms hardware enforcement with global gate + timeslot init)
 
 ### Control, management and statistics
+- YT861x internal copper PHYs expose per-pair cable diagnostics through
+  `ethtool --cable-test <user-netdev>`. The test temporarily interrupts the link.
 - RFC-family MIB coverage (including bridge/RMON classes) - DONE
 - Temperature sensor telemetry (DT-gated per board) - CODE READY
 - OAM and EEE LLDP feature family - CODE READY

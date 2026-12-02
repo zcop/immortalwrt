@@ -701,7 +701,7 @@ define KernelPackage/phy-motorcomm
 endef
 
 define KernelPackage/phy-motorcomm/description
-  Supports the Motorcomm 8511/8521/8531/8531S/8821 Ethernet PHYs
+  Supports Motorcomm Ethernet PHYs, including YT861x cable diagnostics.
 endef
 
 $(eval $(call KernelPackage,phy-motorcomm))
@@ -949,7 +949,7 @@ PKG_CONFIG_DEPENDS += CONFIG_DSA_YT921X_EXPERIMENTAL_QINQ
 define KernelPackage/dsa-yt921x
   SUBMENU:=$(NETWORK_DEVICES_MENU)
   TITLE:=Motorcomm YT921x switch DSA support
-  DEPENDS:=+kmod-dsa
+  DEPENDS:=+kmod-dsa +kmod-phy-motorcomm
   KCONFIG:= \
 	CONFIG_NET_DSA_YT921X \
 	CONFIG_NET_DSA_TAG_YT921X_ENHANCED \
