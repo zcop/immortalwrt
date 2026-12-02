@@ -253,7 +253,7 @@ int yt921x_dsa_port_enable(struct dsa_switch *ds, int port,
 		return 0;
 
 	mutex_lock(&priv->reg_lock);
-	if (priv->tag_8021q && priv->bridge_vlan_fault[port]) {
+	if (priv->bridge_vlan_fault[port]) {
 		mutex_unlock(&priv->reg_lock);
 		return -EIO;
 	}

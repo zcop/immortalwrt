@@ -1330,6 +1330,14 @@ yt921x_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 			       struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	const u32 regs[] = {
+		YT921X_PORTn_VLAN_CTRL(port), YT921X_PORTn_VLAN_CTRL1(port),
+		YT921X_VLAN_IGR_FILTER, YT921X_PORTn_IGR_TPID(port),
+	};
+	u32 saved[ARRAY_SIZE(regs)];
+	u16 old_pvid;
+	bool restore_failed = false;
+	unsigned int i;
 	int res;
 
 	if (dsa_is_cpu_port(ds, port))
@@ -1344,14 +1352,31 @@ yt921x_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 				yt921x_8021q_fault(priv, port);
 			break;
 		}
-		res = yt921x_vlan_filtering(priv, port, vlan_filtering);
+		if (priv->bridge_vlan_fault[port]) {
+			res = -EIO;
+			break;
+		}
+
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			res = yt921x_reg_read(priv, regs[i], &saved[i]);
+			if (res)
+				break;
+		}
 		if (res)
 			break;
 
-		/* Keep VLAN/FID transition clean: drop stale dynamic entries
-		 * learned under the previous filtering mode.
-		 */
-		res = yt921x_fdb_flush_port(priv, port, false);
+		old_pvid = priv->bridge_pvid[port];
+		res = yt921x_vlan_filtering(priv, port, vlan_filtering);
+		if (!res)
+			res = yt921x_fdb_flush_port(priv, port, false);
+		if (res) {
+			priv->bridge_pvid[port] = old_pvid;
+			for (i = ARRAY_SIZE(regs); i-- > 0; )
+				if (yt921x_reg_write(priv, regs[i], saved[i]))
+					restore_failed = true;
+			if (restore_failed)
+				yt921x_8021q_fault(priv, port);
+		}
 	} while (0);
 	mutex_unlock(&priv->reg_lock);
 	if (res)
