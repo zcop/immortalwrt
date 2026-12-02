@@ -337,7 +337,7 @@ static void yt921x_mdio_shutdown(struct mdio_device *mdiodev)
 	}
 
 #if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
-	cancel_delayed_work_sync(&priv->storm_guard_work);
+	disable_delayed_work_sync(&priv->storm_guard_work);
 #endif
 
 	dsa_switch_shutdown(&priv->ds);
@@ -358,12 +358,11 @@ static void yt921x_mdio_remove(struct mdio_device *mdiodev)
 	}
 
 #if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
-	cancel_delayed_work_sync(&priv->storm_guard_work);
+	disable_delayed_work_sync(&priv->storm_guard_work);
 #endif
 
-	dsa_unregister_switch(&priv->ds);
-
 	yt921x_proc_exit(priv);
+	dsa_unregister_switch(&priv->ds);
 	mutex_destroy(&priv->reg_lock);
 }
 
@@ -532,6 +531,9 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 
 	res = dsa_register_switch(ds);
 	if (res) {
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
+		disable_delayed_work_sync(&priv->storm_guard_work);
+#endif
 		mutex_destroy(&priv->reg_lock);
 		return res;
 	}
@@ -539,6 +541,9 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 	res = yt921x_proc_init(priv);
 	if (res) {
 		dsa_unregister_switch(ds);
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
+		disable_delayed_work_sync(&priv->storm_guard_work);
+#endif
 		mutex_destroy(&priv->reg_lock);
 		return res;
 	}
