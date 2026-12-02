@@ -1713,9 +1713,21 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 		 struct flow_cls_offload *cls, bool ingress)
 {
 	int port = ports_mask ? __ffs(ports_mask) : -1;
+	const u32 scale = (U16_MAX + 1U) / (FIELD_MAX(YT921X_ACL_KEYb_ORD_M) + 1);
+	u32 prio = cls->common.prio;
+	u32 order;
 	unsigned int size;
 	int res;
 
+	if (prio == U16_MAX) {
+		order = 0;
+	} else if (prio && prio < U16_MAX && !(prio % scale)) {
+		order = (U16_MAX + 1U - prio) / scale;
+	} else {
+		NL_SET_ERR_MSG_FMT_MOD(cls->common.extack,
+				       "Priority must be a multiple of %u or 65535", scale);
+		return 0;
+	}
 	size = yt921x_acl_parse_key(priv, group, ports_mask, udfs_ctrl,
 				    udfs_cntp, cls, ingress);
 	if (!size) {
@@ -1733,8 +1745,11 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 		return 0;
 	}
 
-	for (unsigned int i = 0; i < size; i++)
+	for (unsigned int i = 0; i < size; i++) {
 		group[i].cookie = cls->cookie;
+		group[i].key[1] &= ~YT921X_ACL_KEYb_ORD_M;
+		group[i].key[1] |= YT921X_ACL_KEYb_ORD(order);
+	}
 
 	return size;
 }

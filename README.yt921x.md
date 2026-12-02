@@ -182,6 +182,9 @@ for the source checks, measured limits and preserved validated fallback.
 
 ### ACL Engine Offload (`tc flower`)
 - Ingress ACL offload via `tc flower`; general hardware egress flower is rejected with `EOPNOTSUPP` (egress mirroring and shaping use separate hardware paths)
+- Lower numeric TC preferences take precedence. The switch exposes 512 order values.
+  Use preferences 128 through 65408 in steps of 128, or 65535 for the lowest
+  precedence. Other preferences fall back to software or fail with `skip_sw`.
 - Actions implemented:
   - drop
   - redirect
