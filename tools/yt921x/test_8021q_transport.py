@@ -61,7 +61,7 @@ typedef uint64_t u64;
 #define VLAN_VID_MASK 4095
 #define BRIDGE_VLAN_INFO_PVID 2
 #define BRIDGE_VLAN_INFO_UNTAGGED 4
-struct net_device { int id; bool bridge_port, lag_port, vlan_filtering; };
+struct net_device { int id; unsigned int brflags; bool bridge_port, lag_port, vlan_filtering; };
 struct netlink_ext_ack { int unused; };
 struct bridge { struct net_device *dev; unsigned int num; };
 struct dsa_bridge { struct net_device *dev; unsigned int num; };
@@ -84,13 +84,17 @@ struct yt921x_priv {
  u16 direct_vlan_members[4096], direct_vlan_count[11];
  u8 vlan_fid_mode;
  u16 vlan_svl_fid;
- struct { bool mrouter; } ports[11];
+ struct { bool mrouter, isolated, hairpin; } ports[11];
 };
 #define YT921X_VLAN_FID_MODE_SVL 1
 #define YT921X_ACL_TYPE_VLAN 4
 #define dsa_to_port(ds,p) (&(ds)->ports[p])
 #define dsa_is_user_port(ds,p) ((p) >= 0 && (p) < 4)
 #define dsa_is_cpu_port(ds,p) ((p) == 4 || (p) == 8)
+#define BR_ISOLATED 1
+#define BR_HAIRPIN_MODE 2
+#define dsa_port_to_bridge_port(dp) ((dp)->user)
+#define br_port_flag_is_set(dev,flag) ((dev) && ((dev)->brflags & (flag)))
 #define netif_is_bridge_port(dev) ((dev) && (dev)->bridge_port)
 #define netif_is_lag_port(dev) ((dev) && (dev)->lag_port)
 #define br_vlan_enabled(dev) ((dev) && (dev)->vlan_filtering)
@@ -533,8 +537,10 @@ int main(void) {
  {
   reset();priv.qinq=true;priv.tag_8021q=true;standalone(0);assert(!tag(0,3072));
   priv.ds.ports[0].bridge=&bridges[0];userdev[0].bridge_port=true;brdev[0].vlan_filtering=true;
+  userdev[0].brflags=BR_ISOLATED;priv.ports[0].hairpin=true;
   bool tx=true;struct dsa_bridge bridge={&brdev[0],2};
   assert(!yt921x_dsa_port_bridge_join(&priv.ds,0,bridge,&tx,NULL));
+  assert(priv.ports[0].isolated && !priv.ports[0].hairpin);
   assert(!tx && priv.bridge_vlan_filtering[0] && bridge_join_calls==1);
   v.vid=100;assert(!yt921x_8021q_bridge_vlan(&priv,0,&v,true,NULL));
   assert(pvid(0)==100 && (vlan(100)&YT921X_VLAN_CTRL_PORTn(0)));

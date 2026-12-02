@@ -105,11 +105,12 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 
 struct netlink_ext_ack { const char *msg; };
-struct net_device { int id; };
+struct net_device { int id; unsigned int flags; };
 struct dsa_bridge { struct net_device *dev; unsigned int num; };
 struct dsa_switch { int unused; };
 struct dsa_port { int index; struct dsa_port *cpu_dp; };
 struct yt921x_priv {
+	struct { bool isolated, hairpin; } ports[9];
 	bool tag_8021q;
 	bool qinq;
 	u16 cpu_ports_mask;
@@ -132,6 +133,13 @@ static int lock_calls, unlock_calls;
 static int tag_join_result, restore_result, bridge_join_result, refresh_result;
 static u16 bridge_ports_mask, bridge_join_mask;
 
+#define BR_ISOLATED 1
+#define BR_HAIRPIN_MODE 2
+#define dsa_port_to_bridge_port(dp) (port_bridge[(dp)->index])
+#define br_port_flag_is_set(dev, f) ((dev) && ((dev)->flags & (f)))
+#define br_vlan_enabled(dev) false
+#define yt921x_direct_vlan_join_check(priv, port, extack) 0
+#define yt921x_8021q_filtering(priv, port, enabled, extack) 0
 static struct dsa_port *dsa_to_port(struct dsa_switch *d, int p)
 {
 	(void)d;

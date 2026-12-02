@@ -2010,6 +2010,7 @@ yt921x_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 			    struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	struct net_device *brport;
 	u16 ports_mask;
 	int res;
 
@@ -2051,7 +2052,10 @@ yt921x_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 	ports_mask = yt921x_dsa_bridge_ports(ds, bridge.dev);
 	ports_mask |= priv->cpu_ports_mask;
 
+	brport = dsa_port_to_bridge_port(dsa_to_port(ds, port));
 	mutex_lock(&priv->reg_lock);
+	priv->ports[port].isolated = br_port_flag_is_set(brport, BR_ISOLATED);
+	priv->ports[port].hairpin = br_port_flag_is_set(brport, BR_HAIRPIN_MODE);
 	if (priv->qinq)
 		res = yt921x_qinq_restore_standalone(priv, port);
 	else
