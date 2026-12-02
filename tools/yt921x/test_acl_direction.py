@@ -412,6 +412,17 @@ yt921x_acl_flow_stats_free(struct yt921x_priv *priv, u32 flow_stats_id)
 	g_flow_free_calls++;
 }
 
+#define YT921X_ACL_PORT 0x202000
+static int yt921x_reg_set_bits(struct yt921x_priv *priv, u32 reg, u32 bits)
+{
+	(void)priv;
+	return reg == YT921X_ACL_PORT && bits == BIT(1) ? 0 : -EINVAL;
+}
+static void yt921x_acl_disable_idle_port(struct yt921x_priv *priv, int port)
+{
+	(void)priv;
+	(void)port;
+}
 @FUNCTION@
 @QINQ_CPU@
 

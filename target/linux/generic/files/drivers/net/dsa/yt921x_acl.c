@@ -2209,6 +2209,25 @@ out_unlock:
 	return res;
 }
 
+/* Called with reg_lock held, only for DSA user ports. The reserved QinQ
+ * block is outside the flower table and its CPU-port bits stay enabled.
+ */
+static void yt921x_acl_disable_idle_port(struct yt921x_priv *priv, int port)
+{
+	int res;
+
+	for (unsigned int i = 0; i < YT921X_ACL_NUM; i++) {
+		const struct yt921x_acl_entry *entry = &priv->acl.entries[i];
+
+		if (entry->cookie && (entry->key[1] & YT921X_ACL_KEYb_SPORTn(port)))
+			return;
+	}
+	res = yt921x_reg_clear_bits(priv, YT921X_ACL_PORT, BIT(port));
+	if (res)
+		YT921X_RECORD_ERR(priv, acl_commit_errors, YT921X_TELEM_STAGE_ACL_COMMIT,
+				  res, port, YT921X_ACL_PORT, 0, 0);
+}
+
 int
 yt921x_dsa_cls_flower_del(struct dsa_switch *ds, int port,
 			  struct flow_cls_offload *cls, bool ingress)
@@ -2225,8 +2244,11 @@ yt921x_dsa_cls_flower_del(struct dsa_switch *ds, int port,
 
 	mutex_lock(&priv->reg_lock);
 	res = yt921x_acl_del(priv, port, cls->cookie, &mirror_en, &mirror_to_port);
-	if (!res && mirror_en)
-		yt921x_acl_mirror_put(priv, mirror_to_port);
+	if (!res) {
+		yt921x_acl_disable_idle_port(priv, port);
+		if (mirror_en)
+			yt921x_acl_mirror_put(priv, mirror_to_port);
+	}
 	mutex_unlock(&priv->reg_lock);
 
 	return res;
@@ -2332,21 +2354,15 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		mirror_prepared = true;
 	}
 
+	res = yt921x_reg_set_bits(priv, YT921X_ACL_PORT, BIT(port));
+	if (res)
+		goto out_cleanup;
+
 	res = yt921x_acl_add(priv, group, size, udfs_ctrl, udfs_cnt,
 			     cls->common.extack);
-	if (res && meter_id != YT921X_ACL_METER_ID_INVALID) {
-		yt921x_acl_meter_clear_hw(priv, meter_id);
-		yt921x_acl_meter_free(priv, meter_id);
-		meter_id = YT921X_ACL_METER_ID_INVALID;
-	}
-	if (res && flow_stats_id != YT921X_ACL_FLOW_STATS_ID_INVALID) {
-		yt921x_acl_flow_stats_clear_hw(priv, flow_stats_id);
-		yt921x_acl_flow_stats_free(priv, flow_stats_id);
-		flow_stats_id = YT921X_ACL_FLOW_STATS_ID_INVALID;
-	}
-	if (res && mirror_prepared)
-		yt921x_acl_mirror_put(priv, group[0].mirror_to_port);
-	goto out_unlock;
+	if (!res)
+		goto out_unlock;
+	yt921x_acl_disable_idle_port(priv, port);
 
 out_cleanup:
 	if (res && meter_id != YT921X_ACL_METER_ID_INVALID) {

@@ -1397,8 +1397,10 @@ static int yt921x_chip_setup_acl(struct yt921x_priv *priv)
 	if (res)
 		return res;
 
-	ctrl = YT921X_ACL_PORT_PORTS_M;
-	res = yt921x_reg_write(priv, YT921X_ACL_PORT, ctrl);
+	/* Reserved QinQ steering uses the CPU ports independently of TC. */
+	ctrl = priv->qinq ? priv->cpu_ports_mask : 0;
+	res = yt921x_reg_update_bits(priv, YT921X_ACL_PORT,
+				     YT921X_ACL_PORT_PORTS_M, ctrl);
 	if (res)
 		return res;
 
