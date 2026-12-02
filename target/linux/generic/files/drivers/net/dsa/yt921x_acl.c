@@ -383,7 +383,8 @@ yt921x_acl_parse_key(struct yt921x_priv *priv,
 	      BIT_ULL(FLOW_DISSECTOR_KEY_PPPOE) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_META) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_ETH_ADDRS) |
-	      BIT_ULL(FLOW_DISSECTOR_KEY_TCP))) {
+	      BIT_ULL(FLOW_DISSECTOR_KEY_TCP) |
+	      BIT_ULL(FLOW_DISSECTOR_KEY_ICMP))) {
 		NL_SET_ERR_MSG_FMT_MOD(extack,
 				       "Unsupported keys used: 0x%016llx",
 				       dissector->used_keys);
@@ -1070,6 +1071,33 @@ meta_done:
 			entry->mask[0] = YT921X_ACL_BINa_UDF_UDF0((u16)match.mask->ttl << 8);
 			udfs_ctrl[*udfs_cntp] = udf_ctrl;
 			(*udfs_cntp)++;
+		}
+	}
+
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ICMP)) {
+		struct flow_match_icmp match;
+		u16 key, mask;
+
+		flow_rule_match_icmp(rule, &match);
+		if (match.mask->id ||
+		    !((n_proto_is_ipv4 && ip_proto == IPPROTO_ICMP) ||
+		      (n_proto_is_ipv6 && ip_proto == IPPROTO_ICMPV6))) {
+			NL_SET_ERR_MSG_MOD(extack, "ICMP offload requires matching IP family and supports only type/code");
+			return 0;
+		}
+		mask = ((u16)match.mask->type << 8) | match.mask->code;
+		if (mask) {
+			if (*udfs_cntp >= YT921X_UDF_NUM) {
+				NL_SET_ERR_MSG_MOD(extack, "UDF selector limit reached");
+				return 0;
+			}
+			key = ((u16)match.key->type << 8) | match.key->code;
+			entry_prepare();
+			entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_UDF0 +
+							     *udfs_cntp);
+			entry->key[0] = YT921X_ACL_BINa_UDF_UDF0(key & mask);
+			entry->mask[0] = YT921X_ACL_BINa_UDF_UDF0(mask);
+			udfs_ctrl[(*udfs_cntp)++] = YT921X_UDF_CTRL_UDF_TYPE_L4;
 		}
 	}
 
@@ -1966,7 +1994,8 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 
 		if (priv->udfs_refcnt[o])
 			continue;
-		res = yt921x_reg_write(priv, YT921X_UDFn_CTRL(o), udfs_ctrl[i]);
+		/* Each template uses the upper half, backed by selector 2 * o. */
+		res = yt921x_reg_write(priv, YT921X_UDFn_CTRL(2 * o), udfs_ctrl[i]);
 		if (res)
 			return res;
 	}

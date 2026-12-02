@@ -203,6 +203,8 @@ frame on the ingress netdev.
 Generic forward-and-copy to the CPU has no `tc flower` mapping in this driver.
 
 ### ACL UDF Surfaces
+- ICMPv4 and ICMPv6 type/code masks share one L4 selector. Supply the matching
+  IP family and exact ICMP protocol. Echo identifier matching is unsupported.
 - UDF-backed `ip_ttl` / IPv6 hop-limit match path
 - UDF selector remap/refcount lifecycle handling
 - Strict guardrails for unsupported combined shapes
