@@ -90,12 +90,13 @@ int main(void) {
  check(true,false,3,false,max_exp,9208);check(true,false,4,true,max_exp,9216);
  check(true,false,8,true,max_exp,9216);
  /* QinQ regression: one customer C-tag on user ports. */
- check(true,true,3,false,1500,1522);check(true,true,4,true,1500,1526);
- check(true,true,8,true,1500,1526);
- check(true,true,3,false,9000,9022);check(true,true,4,true,9000,9026);
- check(true,true,8,true,9000,9026);
- check(true,true,3,false,max_exp,9212);check(true,true,4,true,max_exp,9216);
- check(true,true,8,true,max_exp,9216);
+ check(true,true,3,false,1500,1522);check(true,true,4,true,1500,1530);
+ check(true,true,8,true,1500,1530);
+ check(true,true,3,false,9000,9022);check(true,true,4,true,9000,9030);
+ check(true,true,8,true,9000,9030);
+ int max_qinq=yt921x_dsa_port_max_mtu(&priv.ds,3);assert(max_qinq==9186);
+ check(true,true,3,false,max_qinq,9208);check(true,true,4,true,max_qinq,9216);
+ check(true,true,8,true,max_qinq,9216);
  /* A single classic customer tag fits inside the two-tag allowance. */
  assert(1500+ETH_HLEN+ETH_FCS_LEN+VLAN_HLEN < 1526);
  error=-EIO;writes=0;value=0x12345678;

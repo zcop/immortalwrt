@@ -724,7 +724,10 @@ yt921x_dsa_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 		    !yt921x_is_secondary_cpu_port(priv, port))
 			frame_size += YT921X_TAG_LEN;
 	} else if (dsa_port_is_cpu(dp)) {
-		frame_size += YT921X_TAG_LEN;
+		/* A QinQ control frame can carry both the private header and
+		 * an in-band customer tag.
+		 */
+		frame_size += YT921X_TAG_LEN + (priv->qinq ? VLAN_HLEN : 0);
 	} else if (priv->qinq) {
 		/* User frames may carry a customer C-tag. The CPU allowance
 		 * already covers the internal S+C pair.
@@ -752,7 +755,8 @@ int yt921x_dsa_port_max_mtu(struct dsa_switch *ds, int port)
 		return YT921X_FRAME_SIZE_MAX - ETH_HLEN - ETH_FCS_LEN -
 		       2 * VLAN_HLEN - YT921X_TAG_LEN;
 
-	return YT921X_FRAME_SIZE_MAX - ETH_HLEN - ETH_FCS_LEN - YT921X_TAG_LEN;
+	return YT921X_FRAME_SIZE_MAX - ETH_HLEN - ETH_FCS_LEN - YT921X_TAG_LEN -
+	       (priv->qinq ? VLAN_HLEN : 0);
 }
 
 static int yt921x_mtu_fetch(struct yt921x_priv *priv, int port)
