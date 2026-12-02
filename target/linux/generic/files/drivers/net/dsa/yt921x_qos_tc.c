@@ -239,7 +239,7 @@ static void yt921x_qos_telemetry_fill(struct yt921x_priv *priv, int port, u64 *d
 	unsigned int mc_dwrr = 0;
 	u32 port_ctrl = 0;
 	u32 port_ebs_eir = 0;
-	u32 queue_en_mask = 0;
+	u64 *queue_en_mask;
 	size_t j = 0;
 	u64 rate_kbps;
 	int qid;
@@ -283,6 +283,8 @@ static void yt921x_qos_telemetry_fill(struct yt921x_priv *priv, int port, u64 *d
 		FIELD_GET(YT921X_PSCH_SHP_EBS_M, port_ebs_eir),
 		FIELD_GET(YT921X_PSCH_SHP_TOKEN_LEVEL_M, port_ctrl));
 
+	queue_en_mask = &data[j++];
+	*queue_en_mask = 0;
 	for (qid = 0; qid < YT921X_QSCH_SHP_QUEUES; qid++) {
 		u32 idx = 0;
 		u32 w0 = 0;
@@ -300,7 +302,7 @@ static void yt921x_qos_telemetry_fill(struct yt921x_priv *priv, int port, u64 *d
 		if (res || !(w2 & YT921X_QSCH_SHP_C_SHAPER_EN))
 			continue;
 
-		queue_en_mask |= BIT(qid);
+		*queue_en_mask |= BIT(qid);
 
 		res = yt921x_reg_read(priv, YT921X_QSCH_SHP_WORD0(idx), &w0);
 		if (res)
@@ -316,7 +318,6 @@ static void yt921x_qos_telemetry_fill(struct yt921x_priv *priv, int port, u64 *d
 				FIELD_GET(YT921X_QSCH_SHP_TOKEN_LEVEL_M, w2));
 	}
 
-	data[j++] = queue_en_mask;
 	j += YT921X_QSCH_SHP_QUEUES;
 	j += YT921X_QSCH_SHP_QUEUES;
 
