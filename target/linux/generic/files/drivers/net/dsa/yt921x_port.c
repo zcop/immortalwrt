@@ -875,12 +875,6 @@ validate_force_mode:
 		return 0;
 	}
 
-incompatible:
-	dev_err(dev,
-		"Port %d serdes-mode incompatible with phy-mode %d\n",
-		port, interface);
-	return -EINVAL;
-
 from_phy_mode:
 	switch (interface) {
 	case PHY_INTERFACE_MODE_SGMII:
@@ -901,6 +895,12 @@ from_phy_mode:
 	}
 
 	return 0;
+
+incompatible:
+	dev_err(dev,
+		"Port %d serdes-mode incompatible with phy-mode %d\n",
+		port, interface);
+	return -EINVAL;
 }
 
 static int
