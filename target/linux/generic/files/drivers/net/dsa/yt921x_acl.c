@@ -201,14 +201,18 @@ yt921x_acl_meter_apply(struct yt921x_priv *priv, int port, u32 meter_id,
  */
 static void
 yt921x_acl_entry_set(struct yt921x_acl_entry *entry, unsigned int offset,
-		     u32 flags)
+		     u32 flags, bool value)
 {
-	entry->key[offset] |= flags;
+	if (value)
+		entry->key[offset] |= flags;
+	else
+		entry->key[offset] &= ~flags;
 	entry->mask[offset] |= flags;
 }
 
 static unsigned int
-yt921x_acl_append_first_frag(struct yt921x_acl_entry *group, unsigned int size)
+yt921x_acl_append_first_frag(struct yt921x_acl_entry *group, unsigned int size,
+			   bool value)
 {
 	unsigned int i;
 
@@ -217,11 +221,11 @@ yt921x_acl_append_first_frag(struct yt921x_acl_entry *group, unsigned int size)
 		case YT921X_ACL_TYPE_IPV6_DA2:
 		case YT921X_ACL_TYPE_IPV6_SA2:
 			yt921x_acl_entry_set(&group[i], 1,
-					     YT921X_ACL_BINb_IPV6_xA2_FIRST_FRAG);
+					     YT921X_ACL_BINb_IPV6_xA2_FIRST_FRAG, value);
 			return size;
 		case YT921X_ACL_TYPE_MISC:
 			yt921x_acl_entry_set(&group[i], 0,
-					     YT921X_ACL_BINa_MISC_FIRST_FRAG);
+					     YT921X_ACL_BINa_MISC_FIRST_FRAG, value);
 			return size;
 		default:
 			break;
@@ -233,13 +237,14 @@ yt921x_acl_append_first_frag(struct yt921x_acl_entry *group, unsigned int size)
 	group[i] = (typeof(*group)){};
 	group[i].meter_id = YT921X_ACL_METER_ID_INVALID;
 	group[i].key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_MISC);
-	yt921x_acl_entry_set(&group[i], 0, YT921X_ACL_BINa_MISC_FIRST_FRAG);
+	yt921x_acl_entry_set(&group[i], 0, YT921X_ACL_BINa_MISC_FIRST_FRAG, value);
 
 	return size + 1;
 }
 
 static unsigned int
-yt921x_acl_append_frag(struct yt921x_acl_entry *group, unsigned int size)
+yt921x_acl_append_frag(struct yt921x_acl_entry *group, unsigned int size,
+			   bool value)
 {
 	unsigned int i;
 
@@ -248,20 +253,20 @@ yt921x_acl_append_frag(struct yt921x_acl_entry *group, unsigned int size)
 		case YT921X_ACL_TYPE_IPV4_DA:
 		case YT921X_ACL_TYPE_IPV4_SA:
 			yt921x_acl_entry_set(&group[i], 1,
-					     YT921X_ACL_BINb_IPV4_FRAG);
+					     YT921X_ACL_BINb_IPV4_FRAG, value);
 			return size;
 		case YT921X_ACL_TYPE_IPV6_DA3:
 		case YT921X_ACL_TYPE_IPV6_SA3:
 			yt921x_acl_entry_set(&group[i], 1,
-					     YT921X_ACL_BINb_IPV6_xA3_FRAG);
+					     YT921X_ACL_BINb_IPV6_xA3_FRAG, value);
 			return size;
 		case YT921X_ACL_TYPE_MISC:
 			yt921x_acl_entry_set(&group[i], 1,
-					     YT921X_ACL_BINb_MISC_FRAG);
+					     YT921X_ACL_BINb_MISC_FRAG, value);
 			return size;
 		case YT921X_ACL_TYPE_L4:
 			yt921x_acl_entry_set(&group[i], 1,
-					     YT921X_ACL_BINb_L4_FRAG);
+					     YT921X_ACL_BINb_L4_FRAG, value);
 			return size;
 		default:
 			break;
@@ -273,7 +278,7 @@ yt921x_acl_append_frag(struct yt921x_acl_entry *group, unsigned int size)
 	group[i] = (typeof(*group)){};
 	group[i].meter_id = YT921X_ACL_METER_ID_INVALID;
 	group[i].key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_MISC);
-	yt921x_acl_entry_set(&group[i], 1, YT921X_ACL_BINb_MISC_FRAG);
+	yt921x_acl_entry_set(&group[i], 1, YT921X_ACL_BINb_MISC_FRAG, value);
 
 	return size + 1;
 }
@@ -1075,7 +1080,7 @@ meta_done:
 			entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_MISC);
 		}
 
-		yt921x_acl_entry_set(entry, 0, YT921X_ACL_BINa_MISC_PPPOE_FLAG);
+		yt921x_acl_entry_set(entry, 0, YT921X_ACL_BINa_MISC_PPPOE_FLAG, true);
 	}
 
 	if (have_eth) {
@@ -1122,10 +1127,15 @@ meta_done:
 						     match->mask->flags, extack))
 			return 0;
 
-		if (match->mask->flags & FLOW_DIS_FIRST_FRAG)
-			size = yt921x_acl_append_first_frag(group, size);
-		else if (match->mask->flags & FLOW_DIS_IS_FRAGMENT)
-			size = yt921x_acl_append_frag(group, size);
+		if (match->mask->flags & FLOW_DIS_FIRST_FRAG) {
+			size = yt921x_acl_append_first_frag(group, size,
+					match->key->flags & FLOW_DIS_FIRST_FRAG);
+			if (!size)
+				goto too_complex;
+		}
+		if (match->mask->flags & FLOW_DIS_IS_FRAGMENT)
+			size = yt921x_acl_append_frag(group, size,
+					match->key->flags & FLOW_DIS_IS_FRAGMENT);
 
 		if (!size)
 			goto too_complex;
