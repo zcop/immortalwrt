@@ -862,7 +862,7 @@ void yt921x_storm_guard_workfn(struct work_struct *work)
 		u64 pps;
 
 		if (yt921x_read_mib(priv, port))
-			continue;
+			goto check_hold;
 
 		rx_broadcast = pp->mib.rx_broadcast;
 		rx_multicast = pp->mib.rx_multicast;
@@ -886,6 +886,7 @@ void yt921x_storm_guard_workfn(struct work_struct *work)
 			priv->storm_guard_block_until[port] =
 				now + msecs_to_jiffies(hold_ms);
 
+check_hold:
 		if (priv->storm_guard_block_until[port] &&
 		    time_before(now, priv->storm_guard_block_until[port]))
 			storm_mask |= BIT(port);
