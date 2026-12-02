@@ -204,6 +204,12 @@ int main(void)
     memcpy(expected + 12, frame + 20, 48);
     delivered(3, 0, 0, false);
 
+    /* The private EtherType on a raw conduit is ordinary frame data. */
+    reset(0, 0, 5);
+    assert(yt921x_tag_rcv(&skb, &secondary) == &skb);
+    assert(skb.dev == &users[3] && skb.data == frame + 14 && skb.len == 54);
+    assert(!skb.priority && !mark_calls);
+
     const unsigned int forwarded[] = { 0x00, 0x1b, 0x1c };
     for (unsigned int i = 0; i < 3; i++) {
         reset(3, forwarded[i], 0);

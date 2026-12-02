@@ -170,41 +170,40 @@ yt921x_tag_rcv(struct sk_buff *skb, struct net_device *netdev)
 	u16 code;
 	u16 rx;
 
+	if (yt921x_conduit_is_raw(cpu_dp)) {
+		struct dsa_port *dp;
+		struct net_device *user = NULL;
+
+		dsa_switch_for_each_user_port(dp, cpu_dp->ds) {
+			if (dsa_port_to_conduit(dp) != netdev)
+				continue;
+
+			if (!dp->user)
+				continue;
+
+			if (unlikely(user)) {
+				dev_warn_ratelimited(&netdev->dev,
+						     "secondary conduit has multiple user ports, dropping raw frame\n");
+				return NULL;
+			}
+
+			user = dp->user;
+		}
+
+		if (likely(user)) {
+			skb->dev = user;
+			return skb;
+		}
+		return NULL;
+	}
+
 	if (unlikely(!pskb_may_pull(skb, YT921X_TAG_LEN)))
 		return NULL;
 
 	tag = dsa_etype_header_pos_rx(skb);
 
-	if (unlikely(tag[0] != htons(ETH_P_YT921X))) {
-		/* Secondary conduit receives plain Ethernet frames. */
-		if (yt921x_conduit_is_raw(cpu_dp)) {
-			struct dsa_port *dp;
-			struct net_device *user = NULL;
-
-			dsa_switch_for_each_user_port(dp, cpu_dp->ds) {
-				if (dsa_port_to_conduit(dp) != netdev)
-					continue;
-
-				if (!dp->user)
-					continue;
-
-				if (unlikely(user)) {
-					dev_warn_ratelimited(&netdev->dev,
-							     "secondary conduit has multiple user ports, dropping raw frame\n");
-					return NULL;
-				}
-
-				user = dp->user;
-			}
-
-			if (likely(user)) {
-				skb->dev = user;
-				return skb;
-			}
-		}
-
+	if (unlikely(tag[0] != htons(ETH_P_YT921X)))
 		return NULL;
-	}
 
 	/* Locate which port this is coming from */
 	rx = ntohs(tag[2]);
