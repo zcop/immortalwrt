@@ -773,7 +773,7 @@ static u64 ldexpu64(u64 v, int e)
 }
 
 /* slot (ns) * rate (/s) / 10^9 (ns/s) = 2^C * token * 4^unit */
-static u32 rate2token(u64 rate, unsigned int slot_ns, int unit, int C)
+static u64 rate2token(u64 rate, unsigned int slot_ns, int unit, int C)
 {
 	int e = 2 * unit + C + YT921X_TOKEN_RATE_C;
 
@@ -897,7 +897,9 @@ static int yt921x_tbf_rate_to_token(u64 rate_bytes_ps, unsigned int slot_ns,
 				    u8 token_level, u32 *tokenp)
 {
 	u64 rate_bps;
-	u32 token;
+	u64 token;
+	int shift = -(2 * token_level + 4 + YT921X_TOKEN_RATE_C);
+	u64 limit = shift > 0 ? U64_MAX >> shift : U64_MAX;
 
 	if (!rate_bytes_ps || !slot_ns)
 		return -EINVAL;
@@ -906,7 +908,7 @@ static int yt921x_tbf_rate_to_token(u64 rate_bytes_ps, unsigned int slot_ns,
 		return -EOPNOTSUPP;
 
 	rate_bps = rate_bytes_ps * 8ULL;
-	if (rate_bps > div_u64(U64_MAX, slot_ns))
+	if (rate_bps > div_u64(limit, slot_ns))
 		return -EOPNOTSUPP;
 
 	token = rate2token(rate_bps, slot_ns, token_level, 4);
