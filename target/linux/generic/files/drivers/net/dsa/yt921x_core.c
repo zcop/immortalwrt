@@ -132,7 +132,7 @@ int yt921x_reg_read(struct yt921x_priv *priv, u32 reg, u32 *valp)
 {
 	int res;
 
-	WARN_ON(!mutex_is_locked(&priv->reg_lock));
+	lockdep_assert_held_once(&priv->reg_lock);
 
 	res = priv->reg_ops->read(priv->reg_ctx, reg, valp);
 	if (res)
@@ -146,7 +146,7 @@ int yt921x_reg_write(struct yt921x_priv *priv, u32 reg, u32 val)
 {
 	int res;
 
-	WARN_ON(!mutex_is_locked(&priv->reg_lock));
+	lockdep_assert_held_once(&priv->reg_lock);
 
 	res = priv->reg_ops->write(priv->reg_ctx, reg, val);
 	if (res)
