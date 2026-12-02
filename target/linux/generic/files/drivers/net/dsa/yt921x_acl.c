@@ -2389,8 +2389,8 @@ yt921x_mirror_del(struct yt921x_priv *priv, int port, bool ingress)
 		return res;
 
 	ctrl = val & ~src_mask;
-	mirror_active = ctrl & (YT921X_MIRROR_EGR_PORTS_M |
-				YT921X_MIRROR_IGR_PORTS_M);
+	mirror_active = priv->acl_mirror_count ||
+		(ctrl & (YT921X_MIRROR_EGR_PORTS_M | YT921X_MIRROR_IGR_PORTS_M));
 	if (!mirror_active)
 		ctrl &= ~YT921X_MIRROR_PORT_M;
 	if (ctrl != val) {
@@ -2425,6 +2425,11 @@ yt921x_mirror_add(struct yt921x_priv *priv, int port, bool ingress,
 	res = yt921x_reg_read(priv, YT921X_MIRROR, &val);
 	if (res)
 		return res;
+
+	if (priv->acl_mirror_count && priv->acl_mirror_to_port != to_local_port) {
+		NL_SET_ERR_MSG_MOD(extack, "ACL mirror owns a different destination port");
+		return -EBUSY;
+	}
 
 	/* other mirror tasks & different dst port -> conflict */
 	if ((val & ~srcs & (YT921X_MIRROR_EGR_PORTS_M |
