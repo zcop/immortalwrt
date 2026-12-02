@@ -1264,6 +1264,13 @@ yt921x_acl_parse_mangle_dscp(const struct flow_rule *rule,
 			return -EOPNOTSUPP;
 		}
 
+		if ((byte_idx ? byte0_mask : byte1_mask) != 0xff ||
+		    (byte_idx ? byte0_val : byte1_val)) {
+			NL_SET_ERR_MSG_MOD(extack,
+					   "IPv4 DSCP rewrite must preserve the adjacent byte");
+			return -EOPNOTSUPP;
+		}
+
 		if (byte_mask != 0x03 || (byte_val & 0x03)) {
 			NL_SET_ERR_MSG_MOD(extack,
 					   "IPv4 DSCP rewrite requires 'retain 0xfc'");
