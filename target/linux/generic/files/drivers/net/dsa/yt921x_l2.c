@@ -1190,7 +1190,7 @@ yt921x_vlan_filtering(struct yt921x_priv *priv, int port, bool vlan_filtering)
 
 	if (!bdev || !vlan_filtering)
 		pvid = YT921X_VID_UNAWARE;
-	else if (br_vlan_get_pvid(bdev, &pvid))
+	else if (br_vlan_get_pvid(dp->user, &pvid))
 		pvid = 0;
 	res = yt921x_port_set_pvid(priv, port, pvid);
 	if (res)
@@ -1216,6 +1216,9 @@ yt921x_vlan_filtering(struct yt921x_priv *priv, int port, bool vlan_filtering)
 	res = yt921x_vlan_aware_set(priv, port, vlan_filtering);
 	if (res)
 		return res;
+
+	if (bdev && vlan_filtering)
+		priv->bridge_pvid[port] = pvid;
 
 	return 0;
 }
@@ -1365,7 +1368,6 @@ yt921x_dsa_port_vlan_del(struct dsa_switch *ds, int port,
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
 	u16 vid = vlan->vid;
-	u16 pvid = 0;
 	int res;
 
 	if (priv->tag_8021q)
@@ -1377,16 +1379,10 @@ yt921x_dsa_port_vlan_del(struct dsa_switch *ds, int port,
 		if (res)
 			break;
 
-		if (dsa_is_user_port(ds, port)) {
-			struct dsa_port *dp = dsa_to_port(ds, port);
-			struct net_device *bdev;
-
-			bdev = dsa_port_bridge_dev_get(dp);
-			if (bdev) {
-				if (!br_vlan_get_pvid(bdev, &pvid) &&
-				    pvid == vid)
-					res = yt921x_pvid_clear(priv, port);
-			}
+		if (dsa_is_user_port(ds, port) && priv->bridge_pvid[port] == vid) {
+			res = yt921x_pvid_clear(priv, port);
+			if (!res)
+				priv->bridge_pvid[port] = 0;
 		}
 	} while (0);
 	mutex_unlock(&priv->reg_lock);
@@ -1405,7 +1401,6 @@ yt921x_dsa_port_vlan_add(struct dsa_switch *ds, int port,
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
 	u16 vid = vlan->vid;
-	u16 pvid = 0;
 	int res;
 
 	if (priv->tag_8021q)
@@ -1418,19 +1413,16 @@ yt921x_dsa_port_vlan_add(struct dsa_switch *ds, int port,
 		if (res)
 			break;
 
-		if (dsa_is_user_port(ds, port)) {
-			struct dsa_port *dp = dsa_to_port(ds, port);
-			struct net_device *bdev;
-
-			bdev = dsa_port_bridge_dev_get(dp);
-			if (bdev) {
-				if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
-					res = yt921x_pvid_set(priv, port, vid);
-				} else {
-					if (!br_vlan_get_pvid(bdev, &pvid) &&
-					    pvid == vid)
-						res = yt921x_pvid_clear(priv, port);
-				}
+		if (dsa_is_user_port(ds, port) &&
+		    dsa_port_bridge_dev_get(dsa_to_port(ds, port))) {
+			if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
+				res = yt921x_pvid_set(priv, port, vid);
+				if (!res)
+					priv->bridge_pvid[port] = vid;
+			} else if (priv->bridge_pvid[port] == vid) {
+				res = yt921x_pvid_clear(priv, port);
+				if (!res)
+					priv->bridge_pvid[port] = 0;
 			}
 		}
 	} while (0);
