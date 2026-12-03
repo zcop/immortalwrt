@@ -7,48 +7,10 @@
  * qca-nss-qinq: NSS firmware VLAN interfaces for the user ports of a DSA
  * switch carrying exact port SVIDs in an outer 802.1ad tag.
  *
- * Single-tag mode (port_id_tpid=0): the switch talks to its CPU port in
- * plain 802.1Q: a standalone port carries its own VID (3072 + port), the
- * ports of a VLAN-unaware bridge share the bridge's VID (3088 + n) and the
- * switch forwards between them on its own. The NSS firmware parses 802.1Q
- * natively, so each of those VIDs can be a firmware VLAN interface hanging
- * off the conduit's phys_if - what qca-nss-vlan does for netifd's
- * eth0.<vid>, except that the netdev bound to the node is the DSA user
- * port itself. ECM treats a DSA user port as plain ethernet and only
- * needs an NSS interface number for it to write rules; this is where the
- * number comes from. RX and TX are untouched: exceptions come back on the
- * conduit with the tag on and go through the tagger, host TX goes
- * lan1 -> tagger -> conduit -> phys_if.
- *
- * Port-ID mode (port_id_tpid=0x8100 or 0x88a8, matching the QinQ tagger):
- * the stack on the conduit is outer tag = the physical port's standalone
- * VID, inner tag = the customer VID of a VLAN-aware bridge, or the
- * tag_8021q bridge/standalone VID otherwise. The outer VID names the exact
- * user port, not merely a VLAN domain, so every port gets its own firmware
- * chain: a root node carrying the outer tag on the port's phys_if, and one
- * leaf per inner VID with the root as next_hop. All nodes are bound to the
- * port's own netdev. ECM gets the root through
- * qca_nss_qinq_root_if_num(conduit, svid) and a leaf through
- * qca_nss_qinq_lookup(conduit, svid, vid), and puts the tag pair in the
- * flow's VLAN rule slots; the firmware parses and generates the stack on
- * the accelerated path.
- *
- * A bridge's single-tag node is bound to the port the tagger's imprecise
- * RX delivers to (dsa_tag_8021q_find_user), so the host bridge's FDB and
- * ECM's interface hierarchy resolve to the one port that has the number.
- * The set of nodes is recomputed from the live topology after every
- * relevant netdev event; a node whose VID, port or phys_if no longer
- * matches is torn down and rebuilt.
- *
- * A VLAN-aware bridge is different: its frames cross the conduit with the
- * bridge's own VIDs (the CPU port is a tagged member of every bridge VLAN),
- * not with a tag_8021q one, and a port carries as many VIDs as it is a
- * member of. Such a bridge gets one node per (bridge VID, phys_if) in
- * single-tag mode, bound to the first member port for the node's MAC and
- * MTU. A netdev cannot name the node then - one port, several VIDs - so
- * ECM asks for it by VID through qca_nss_qinq_root_if_num() instead of by netdev.
- * Bridge VLAN changes do not raise netdev events; the switchdev notifier
- * covers them.
+ * Each physical port has a root identified by its conduit and outer
+ * 802.1ad SVID. Each 802.1Q customer or internal VID has a leaf under
+ * that root. ECM resolves these pairs when installing accelerated rules.
+ * Netdev and switchdev events invalidate rules and reconcile the nodes.
  *
  * The firmware hands out dynamic interface numbers next-fit and does not
  * reuse a freed slot until the cursor wraps, which takes a moment: after
@@ -72,11 +34,6 @@
 #include <net/switchdev.h>
 #include <nss_api_if.h>
 
-/* exported by net/dsa/tag_8021q.c but declared only in its private header */
-struct net_device *dsa_tag_8021q_find_user(struct net_device *conduit,
-					   int source_port, int switch_id,
-					   int vid, int vbid);
-
 /* for ECM (qca-nss-ecm resolves them with symbol_get(), no link dependency) */
 int qca_nss_qinq_root_if_num(struct net_device *conduit, u16 vid);
 int qca_nss_qinq_lookup(struct net_device *conduit, u16 svid, u16 vid);
@@ -99,7 +56,7 @@ MODULE_PARM_DESC(port_id_tpid,
 
 struct dsa_nss_node {
 	bool ready;			/* Published only after firmware configuration ACK */
-	u16 svid;			/* outer port-ID VID, 0 = single-tag node */
+	u16 svid;			/* outer port-ID VID */
 	u16 vid;			/* node VID, 0 = port root in port-ID mode */
 	int parent_if_num;		/* root node of a leaf, -1 otherwise */
 	int if_num;			/* NSS dynamic interface, -1 = none */
@@ -168,12 +125,8 @@ static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 	n->ready = false;
 	spin_unlock_bh(&dsa_nss_table_lock);
 
-	if (n->svid)
-		pr_info("qca-nss-qinq: %s: drop vlan node if_num %d svid %u vid %u (%s)\n",
-			netdev_name(n->ndev), n->if_num, n->svid, n->vid, why);
-	else
-		pr_info("qca-nss-qinq: %s: drop vlan node if_num %d vid %u (%s)\n",
-			netdev_name(n->ndev), n->if_num, n->vid, why);
+	pr_info("qca-nss-qinq: %s: drop vlan node if_num %d svid %u vid %u (%s)\n",
+		netdev_name(n->ndev), n->if_num, n->svid, n->vid, why);
 	nss_unregister_vlan_if(n->if_num);
 	if (nss_dynamic_interface_dealloc_node(n->if_num,
 			NSS_DYNAMIC_INTERFACE_TYPE_VLAN) != NSS_TX_SUCCESS)
@@ -245,12 +198,10 @@ static int dsa_nss_node_create(struct dsa_nss_node *n,
 		return -EAGAIN;
 	}
 
-	if (w->svid && w->vid)
+	if (w->vid)
 		tag = (ETH_P_8021Q << 16) | w->vid;
-	else if (w->svid)
-		tag = (port_id_tpid << 16) | w->svid;
 	else
-		tag = (ETH_P_8021Q << 16) | w->vid;
+		tag = (port_id_tpid << 16) | w->svid;
 	parent = parent_if_num >= 0 ? parent_if_num : w->phys_if;
 
 	n->svid = w->svid;
@@ -291,13 +242,8 @@ static int dsa_nss_node_create(struct dsa_nss_node *n,
 	n->ready = true;
 	spin_unlock_bh(&dsa_nss_table_lock);
 
-	if (w->svid)
-		pr_info("qca-nss-qinq: %s: vlan node if_num %d svid %u vid %u parent %d phys_if %d\n",
-			netdev_name(ndev), if_num, w->svid, w->vid,
-			parent_if_num, w->phys_if);
-	else
-		pr_info("qca-nss-qinq: %s: vlan node if_num %d vid %u phys_if %d\n",
-			netdev_name(ndev), if_num, w->vid, w->phys_if);
+	pr_info("qca-nss-qinq: %s: vlan node if_num %d svid %u vid %u parent %d phys_if %d\n",
+		netdev_name(ndev), if_num, w->svid, w->vid, parent_if_num, w->phys_if);
 	return 0;
 }
 
@@ -488,88 +434,11 @@ static int dsa_nss_collect_port_pass(struct dsa_nss_want *want, int n, int max,
 	return n;
 }
 
-static int dsa_nss_collect_port_id(struct dsa_nss_want *want, int max)
+static int dsa_nss_collect(struct dsa_nss_want *want, int max)
 {
 	int n = dsa_nss_collect_port_pass(want, 0, max, false);
 
 	return dsa_nss_collect_port_pass(want, n, max, true);
-}
-
-/*
- * One entry per standalone tag_8021q port, one per VLAN-unaware bridge on
- * such ports, one per VLAN of a VLAN-aware bridge on such ports, and one
- * per 802.1Q upper of such a port (its own VID - the switch carries that
- * VLAN through, the tagger leaves it alone, and it is on the conduit as a
- * single tag, exactly like eth0.<vid> on a trunk). Returns the count.
- */
-static int dsa_nss_collect_single(struct dsa_nss_want *want, int max)
-{
-	struct net_device *dev;
-	int n = 0;
-
-	for_each_netdev(&init_net, dev) {
-		struct net_device *conduit, *bound;
-		struct dsa_port *dp;
-		int phys_if;
-		bool upper;
-		u16 vid;
-
-		dp = dsa_nss_port_of(dev, &upper);
-		if (!dp)
-			continue;
-
-		conduit = dp->cpu_dp->conduit;
-		phys_if = nss_cmn_get_interface_number_by_dev(conduit);
-		if (phys_if < 0 || phys_if >= NSS_MAX_PHYSICAL_INTERFACES) {
-			dsa_nss_waiting_phys = true;
-			continue;
-		}	/* conduit not armed as a firmware port */
-
-		if (upper) {
-			vid = vlan_dev_vlan_id(dev);
-			bound = dev;
-		} else if (dp->bridge &&
-			   br_vlan_enabled(dsa_port_bridge_dev_get(dp))) {
-			/* A VLAN-aware bridge's frames carry the bridge's own
-			 * VIDs on the conduit: one node per VID the port is a
-			 * member of, the first port found in a VLAN lending
-			 * the node its MAC and MTU. The tag_8021q range is the
-			 * tagger's and never a bridge VLAN.
-			 */
-			struct bridge_vlan_info vinfo;
-
-			for (vid = 1; vid < VLAN_N_VID && !vid_is_dsa_8021q(vid); vid++) {
-				if (br_vlan_get_info(dev, vid, &vinfo))
-					continue;
-				if (!dsa_nss_want_add(want, &n, max, 0, vid,
-						      phys_if, dev))
-					return n;
-			}
-			continue;
-		} else if (dp->bridge && dp->bridge->tx_fwd_offload) {
-			unsigned int vbid = dsa_port_bridge_num_get(dp);
-
-			vid = dsa_tag_8021q_bridge_vid(vbid);
-			/* the port imprecise RX delivers to, if any is live */
-			bound = dsa_tag_8021q_find_user(conduit, -1, -1, vid, vbid);
-			if (!bound)
-				bound = dev;
-		} else {
-			vid = dsa_tag_8021q_standalone_vid(dp);
-			bound = dev;
-		}
-
-		if (!dsa_nss_want_add(want, &n, max, 0, vid, phys_if, bound))
-			break;
-	}
-	return n;
-}
-
-static int dsa_nss_collect(struct dsa_nss_want *want, int max)
-{
-	if (port_id_tpid)
-		return dsa_nss_collect_port_id(want, max);
-	return dsa_nss_collect_single(want, max);
 }
 
 /* Called with the table spinlock held. */
@@ -616,10 +485,7 @@ static int dsa_nss_lookup(int phys_if, u16 svid, u16 vid)
  * qca_nss_qinq_root_if_num()
  *	The port node of @vid on the phys_if of @conduit, -1 when there is none.
  *
- * Single-tag mode: @vid is the tag the switch puts on the conduit. Port-ID
- * mode: @vid is the outer port ID (the port's standalone VID) and the
- * result is that port's root node; an inner-VLAN flow asks for its leaf
- * through qca_nss_qinq_lookup().
+ * @vid is the exact outer port ID.
  *
  * For ECM, callable from softirq.
  */
@@ -630,8 +496,7 @@ int qca_nss_qinq_root_if_num(struct net_device *conduit, u16 vid)
 	phys_if = nss_cmn_get_interface_number_by_dev(conduit);
 	if (phys_if < 0)
 		return -1;
-	return dsa_nss_lookup(phys_if, port_id_tpid ? vid : 0,
-			      port_id_tpid ? 0 : vid);
+	return dsa_nss_lookup(phys_if, vid, 0);
 }
 EXPORT_SYMBOL_GPL(qca_nss_qinq_root_if_num);
 
@@ -647,8 +512,6 @@ int qca_nss_qinq_lookup(struct net_device *conduit, u16 svid, u16 vid)
 {
 	int phys_if;
 
-	if (!port_id_tpid)
-		return -1;
 	phys_if = nss_cmn_get_interface_number_by_dev(conduit);
 	if (phys_if < 0)
 		return -1;
@@ -728,8 +591,8 @@ static bool dsa_nss_node_matches(const struct dsa_nss_node *n,
 	    !ether_addr_equal(n->mac, w->ndev->dev_addr))
 		return false;
 
-	if (!n->svid || !n->vid)
-		return true;	/* single-tag node or port root */
+	if (!n->vid)
+		return true;
 
 	/* a leaf is only good while its root is the published one */
 	root = dsa_nss_find_root(n->svid, n->phys_if);
@@ -778,8 +641,6 @@ static bool dsa_nss_resync(unsigned int generation)
 			if (dsa_nss_node_matches(n, &want[j]))
 				break;
 		if (j < nwant) {
-			if (!n->svid)
-				continue;
 			root = dsa_nss_find_root(n->svid, n->phys_if);
 			if (root && dsa_nss_root_wanted(root, want, nwant))
 				continue;
@@ -833,17 +694,14 @@ static bool dsa_nss_resync(unsigned int generation)
 	for (j = 0; j < nwant; j++) {
 		struct dsa_nss_node *free = NULL, *root = NULL;
 		struct net_device *binding = want[j].ndev;
-		int parent = -1, ret;
+		int ret;
 
 		if (!want[j].vid)
 			continue;
-		if (want[j].svid) {
-			root = dsa_nss_find_root(want[j].svid, want[j].phys_if);
-			if (!root) {
-				again = true;	/* its root did not come up */
-				continue;
-			}
-			parent = root->if_num;
+		root = dsa_nss_find_root(want[j].svid, want[j].phys_if);
+		if (!root) {
+			again = true;
+			continue;
 		}
 
 		for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
@@ -864,10 +722,10 @@ static bool dsa_nss_resync(unsigned int generation)
 		/* A bridge upper supplies MAC and MTU to multiple leaves.
 		 * Register each such leaf against its owning DSA port.
 		 */
-		if (root && is_vlan_dev(binding) &&
+		if (is_vlan_dev(binding) &&
 		    netif_is_bridge_master(vlan_dev_real_dev(binding)))
 			binding = root->ndev;
-		ret = dsa_nss_node_create(free, &want[j], parent, binding);
+		ret = dsa_nss_node_create(free, &want[j], root->if_num, binding);
 		if (ret)
 			again = true;
 	}
@@ -1065,8 +923,8 @@ static int dsa_nss_status_show(struct seq_file *m, void *v)
 		nodes++;
 	}
 	mutex_unlock(&dsa_nss_lock);
-	seq_printf(m, "mode=%s tpid=%#x nodes=%d resyncs=%d creates=%d destroys=%d alloc_failures=%d retries_pending=%u\n",
-		   port_id_tpid ? "port-id" : "single-tag", port_id_tpid, nodes,
+	seq_printf(m, "mode=port-id tpid=%#x nodes=%d resyncs=%d creates=%d destroys=%d alloc_failures=%d retries_pending=%u\n",
+		   port_id_tpid, nodes,
 		   atomic_read(&dsa_nss_resyncs),
 		   atomic_read(&dsa_nss_creates), atomic_read(&dsa_nss_destroys),
 		   atomic_read(&dsa_nss_alloc_failures), READ_ONCE(dsa_nss_retries));
@@ -1126,8 +984,7 @@ static int __init qca_nss_qinq_init(void)
 	debugfs_create_file("resync", 0200, dsa_nss_dentry, NULL,
 			    &dsa_nss_resync_fops);
 
-	pr_info("qca-nss-qinq: firmware vlan nodes for tag_8021q DSA ports (%s)\n",
-		port_id_tpid ? "QinQ port-ID" : "single-tag");
+	pr_info("qca-nss-qinq: firmware vlan nodes for QinQ port-ID DSA ports\n");
 	dsa_nss_schedule();
 	return 0;
 }

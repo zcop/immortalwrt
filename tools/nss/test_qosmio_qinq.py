@@ -88,7 +88,7 @@ static struct dsa_nss_node dsa_nss_nodes[DSA_NSS_MAX_NODES];
 #define netif_is_bridge_master(d) ((d)->is_bridge)
 static bool dsa_nss_waiting_phys, dsa_nss_reconfiguring, mock_waiting;
 static bool dsa_nss_stopping, dsa_nss_retry_exhausted;
-static unsigned int dsa_nss_retries, port_id_tpid = 0x88a8, dsa_nss_generation;
+static unsigned int dsa_nss_retries, dsa_nss_generation;
 static int dsa_nss_resyncs, dsa_nss_changed, mock_defunct_count;
 static struct delayed_work dsa_nss_work;
 static void atomic_inc(int *p) { ++*p; }
@@ -100,11 +100,6 @@ static int nss_cmn_get_interface_number_by_dev(struct net_device *dev) { return 
 static void dsa_nss_defunct(void) { ++mock_defunct_count; }
 static bool dsa_nss_is_root(const struct dsa_nss_node *n) { return !n->vid; }
 static void (*during_collect)(void);
-static int dsa_nss_collect(struct dsa_nss_want *w, int max) {
-    if (during_collect) during_collect();
-    dsa_nss_waiting_phys = mock_waiting;
-    return 0;
-}
 static bool dsa_nss_node_matches(const struct dsa_nss_node *n,
                                const struct dsa_nss_want *w) { return false; }
 static bool dsa_nss_root_wanted(const struct dsa_nss_node *n,
@@ -218,7 +213,12 @@ int main(void) {
 }
 '''
 
-functions = '\n\n'.join(function(name) for name in (
+functions = r'''static int dsa_nss_collect(struct dsa_nss_want *w, int max) {
+    if (during_collect) during_collect();
+    dsa_nss_waiting_phys = mock_waiting;
+    return 0;
+}
+''' + '\n\n'.join(function(name) for name in (
     'dsa_nss_parent_ready', 'dsa_nss_lookup',
     'qca_nss_qinq_root_if_num', 'qca_nss_qinq_lookup',
     'qca_nss_qinq_resolve', 'dsa_nss_resync',
@@ -889,58 +889,58 @@ int main(void) {
     ds.max_num_bridges = 7; ds.mock_user_port = &dp;
     base.dp = &dp; base.vlans[35] = base.vlans[36] = true;
     devices[0] = &upper35; devices[1] = &base; /* upper first must not own root */
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 3 && owner(want,n,0) == &base && owner(want,n,3072) == &base && owner(want,n,35) == &upper35);
     devices[2] = &upper36;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 4 && owner(want,n,36) == &upper36 && owner(want,n,3072) == &base);
     base.features = 0;
-    assert(dsa_nss_collect_port_id(want,64) == 2);
+    assert(dsa_nss_collect(want,64) == 2);
     base.features = 1; base.vlans[35] = false;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 3 && !owner(want,n,35) && owner(want,n,36) == &upper36);
     base.vlans[35] = true; upper35.master = &bridge;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 3 && !owner(want,n,35));
     upper35.master = NULL; upper35.proto = 0x88a8;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 3 && !owner(want,n,35));
     upper35.proto = 0x8100;
-    n = dsa_nss_collect_port_id(want, 2);
+    n = dsa_nss_collect(want, 2);
     assert(n == 2 && owner(want,n,3072) == &base);
     dp.bridge = &bridge;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 2 && owner(want,n,3089) == &base && !owner(want,n,35));
     bridge.vlan_enabled = true; base.vlans[35] = base.vlans[36] = false; base.vlans[100] = true;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 2 && owner(want,n,100) == &base);
     ops.proto = DSA_TAG_PROTO_QCA_QINQ;
     dp.bridge = NULL;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 2 && owner(want,n,3072) == &base && !owner(want,n,35));
     mock_publish_upper(&base, &upper35);
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 3 && owner(want,n,35) == &upper35 && !owner(want,n,36));
     mock_unpublish_upper(&base, &upper35);
-    assert(dsa_nss_collect_port_id(want,64) == 2);
+    assert(dsa_nss_collect(want,64) == 2);
     mock_publish_upper(&base, &upper35);
     dp.bridge = &bridge; base.master = &bridge; bridge.vlan_enabled = false;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 2 && owner(want,n,3089) == &base && !owner(want,n,36));
     bridge.vlan_enabled = true;
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 2 && owner(want,n,100) == &base && owner(want,n,0) == &base);
     assert(!owner(want,n,35) && !owner(want,n,3072));
     dp.bridge = NULL; base.master = &bridge;
-    assert(dsa_nss_collect_port_id(want, 64) == 0);
+    assert(dsa_nss_collect(want, 64) == 0);
     base.master = NULL; conduit.phys = -1; dsa_nss_waiting_phys = false;
-    assert(!dsa_nss_collect_port_id(want, 64) && dsa_nss_waiting_phys);
+    assert(!dsa_nss_collect(want, 64) && dsa_nss_waiting_phys);
     puts("PASS: actual node collector keeps base leaf, exact direct VID/owner, rejects stale/S-tagged/bridged uppers and bounds capacity");
 }
 '''
 collection_functions = header_functions + '\n\n' + '\n\n'.join(function(name) for name in (
     'dsa_nss_port_is_qca', 'dsa_nss_port_is_8021q', 'dsa_nss_port_of', 'dsa_nss_want_add',
-    'dsa_nss_collect_bridge_uppers', 'dsa_nss_collect_port_pass', 'dsa_nss_collect_port_id'))
+    'dsa_nss_collect_bridge_uppers', 'dsa_nss_collect_port_pass', 'dsa_nss_collect'))
 with tempfile.TemporaryDirectory(prefix='qosmio-collect-') as directory:
     path = Path(directory)
     (path / 'test.c').write_text(mock + ecm_mock + collection_support + collection_functions + collection_checks)
@@ -1000,7 +1000,7 @@ int main(void) {
     mock_publish_upper(&bridge_a, &reserved3091);
     mock_publish_upper(&bridge_b, &b35);
 
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 13);
     assert(owner_key(want, n, 3072, 0) == &port0);
     assert(owner_key(want, n, 3072, 3089) == &port0);
@@ -1020,14 +1020,14 @@ int main(void) {
     assert(!owner_key(want, n, 3074, 100));
 
     mock_unpublish_upper(&bridge_a, &a35);
-    n = dsa_nss_collect_port_id(want, 64);
+    n = dsa_nss_collect(want, 64);
     assert(n == 11);
     assert(!owner_key(want, n, 3072, 35) && !owner_key(want, n, 3073, 35));
     assert(owner_key(want, n, 3074, 35) == &b35);
     mock_publish_upper(&bridge_a, &a35);
 
-    assert(dsa_nss_collect_port_id(want, 3) == 3);
-    assert(dsa_nss_collect_port_id(want, 1) == 1);
+    assert(dsa_nss_collect(want, 3) == 3);
+    assert(dsa_nss_collect(want, 1) == 1);
     puts("PASS: actual collector publishes per-port customer leaves owned by the live upper, keeps bridges/ports distinct and bounds capacity");
     return 0;
 }
