@@ -1,0 +1,36 @@
+--- a/frontends/nss/ecm_nss_multicast_ipv4.c
++++ b/frontends/nss/ecm_nss_multicast_ipv4.c
+@@ -50,6 +50,8 @@
+ #include <linux/if_bridge.h>
+ #include <linux/dsa/8021q.h>
+ #include <linux/dsa/qinq_mcast.h>
++#include <linux/dsa/qca_qinq.h>
++#include <linux/dsa/yt921x_qinq.h>
+ #include <net/arp.h>
+ #include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+@@ -904,17 +906,22 @@
+ 		struct dsa_port *dp, *cpu;
+ 		u16 svid;
+ 
+-		if (vid || !ecm_nss_qinq_is_port(lower))
++		if (!ecm_nss_qinq_is_port(lower) || !netif_running(lower) ||
++		    !netif_carrier_ok(lower))
+ 			return -EOPNOTSUPP;
+ 		dp = dsa_port_from_netdev(lower);
+ 		if (IS_ERR_OR_NULL(dp))
+ 			return -ENODEV;
++		if (vid && !(dp->ds->dst->tag_ops->proto == DSA_TAG_PROTO_QCA_QINQ ?
++			     dsa_qca_qinq_direct_vid_valid(dp, vid) :
++			     dsa_yt921x_qinq_direct_vid_valid(dp, vid)))
++			return -EOPNOTSUPP;
+ 		cpu = READ_ONCE(dp->cpu_dp);
+ 		if (!cpu)
+ 			return -ENODEV;
+ 		svid = dsa_tag_8021q_standalone_vid(dp);
+ 		tags[0] = (ETH_P_8021AD << 16) | svid;
+-		tags[1] = (ETH_P_8021Q << 16) | svid;
++		tags[1] = (ETH_P_8021Q << 16) | (vid ? vid : svid);
+ 		return ecm_nss_qinq_mc_physical_if(READ_ONCE(cpu->conduit));
+ 	}
+ #endif

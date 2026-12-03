@@ -256,12 +256,24 @@ struct net_device {
     struct dsa_port *port;
     struct net_device *master, *lower, *vlan;
 };
+#define DSA_TAG_PROTO_QCA_QINQ 2
+struct tag_ops { int proto; };
+struct tree { struct tag_ops *tag_ops; };
+struct sw { struct tree *dst; };
 struct dsa_port {
+    struct sw *ds;
+    u16 accepted;
     struct dsa_port *cpu_dp;
     struct net_device *conduit;
     u16 svid;
 };
 
+static bool dsa_qca_qinq_direct_vid_valid(struct dsa_port *dp, u16 vid) {
+    return dp->ds->dst->tag_ops->proto == 2 && dp->accepted == vid;
+}
+static bool dsa_yt921x_qinq_direct_vid_valid(struct dsa_port *dp, u16 vid) {
+    return dp->ds->dst->tag_ops->proto == 1 && dp->accepted == vid;
+}
 static bool netif_running(struct net_device *dev) { return dev->running; }
 static bool netif_carrier_ok(struct net_device *dev) { return dev->carrier; }
 static struct net_device *netdev_master_upper_dev_get_rcu(struct net_device *dev) { return dev->master; }
@@ -286,7 +298,8 @@ int main(void) {
     };
     struct net_device tagged = raw;
     struct dsa_port cpu = { .conduit = &raw };
-    struct dsa_port user = { .cpu_dp = &cpu, .svid = 3076 };
+    struct tag_ops ops = {}; struct tree tree = { &ops }; struct sw ds = { &tree };
+    struct dsa_port user = { .ds = &ds, .cpu_dp = &cpu, .svid = 3076 };
     struct net_device wan = raw;
     u32 tags[2];
 
@@ -317,6 +330,16 @@ int main(void) {
     wan.qinq = true;
     assert(ecm_nss_qinq_mc_ingress(&wan, tags) == 0);
     assert(tags[0] == 0x88a80c04 && tags[1] == 0x81000c04);
+    tagged.lower = &wan; wan.vlan = &tagged;
+    for (ops.proto = 1; ops.proto <= 2; ops.proto++) {
+        user.accepted = 35;
+        assert(ecm_nss_qinq_mc_ingress(&tagged, tags) == 0);
+        assert(tags[0] == 0x88a80c04 && tags[1] == 0x81000023);
+        user.accepted = 0;
+        assert(ecm_nss_qinq_mc_ingress(&tagged, tags) < 0);
+    }
+    user.accepted = 35; wan.vlan = NULL;
+    assert(ecm_nss_qinq_mc_ingress(&tagged, tags) < 0);
     wan.master = &tagged;
     assert(ecm_nss_qinq_mc_ingress(&wan, tags) < 0);
     wan.master = NULL;
