@@ -829,6 +829,7 @@ def compose(controller: Path, negative_control: bool) -> str:
         extract_function(src, "dsa_nss_find_root"),
         extract_function(src, "dsa_nss_node_matches"),
         extract_function(src, "dsa_nss_root_wanted"),
+        extract_function(src, "dsa_nss_defunct_pending"),
         extract_function(src, "dsa_nss_resync"),
     ]
 

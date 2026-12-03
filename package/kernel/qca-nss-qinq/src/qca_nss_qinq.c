@@ -100,6 +100,15 @@ static void dsa_nss_defunct(void)
 	}
 }
 
+/* Called under RTNL by immediate notifiers and the worker. Consume before
+ * flushing so a schedule during the flush remains pending for its generation.
+ */
+static void dsa_nss_defunct_pending(void)
+{
+	if (atomic_xchg(&dsa_nss_changed, 0))
+		dsa_nss_defunct();
+}
+
 static atomic_t dsa_nss_resyncs = ATOMIC_INIT(0);
 static atomic_t dsa_nss_alloc_failures = ATOMIC_INIT(0);
 static atomic_t dsa_nss_creates = ATOMIC_INIT(0);
@@ -639,8 +648,7 @@ static bool dsa_nss_resync(unsigned int generation)
 	spin_lock_bh(&dsa_nss_table_lock);
 	dsa_nss_reconfiguring = true;
 	spin_unlock_bh(&dsa_nss_table_lock);
-	if (atomic_xchg(&dsa_nss_changed, 0))
-		dsa_nss_defunct();
+	dsa_nss_defunct_pending();
 	dsa_nss_waiting_phys = false;
 	nwant = dsa_nss_collect(want, DSA_NSS_MAX_NODES);
 	again = dsa_nss_waiting_phys;
@@ -842,7 +850,7 @@ static int dsa_nss_netdev_event(struct notifier_block *nb, unsigned long event,
 		 */
 		dsa_nss_schedule();
 		mutex_lock(&dsa_nss_lock);
-		dsa_nss_defunct();
+		dsa_nss_defunct_pending();
 		dsa_nss_destroy_nodes(dev, "device unregistered");
 		mutex_unlock(&dsa_nss_lock);
 		break;
@@ -855,7 +863,7 @@ static int dsa_nss_netdev_event(struct notifier_block *nb, unsigned long event,
 	case NETDEV_CHANGEMTU:
 		dsa_nss_schedule();
 		if (bridge_port)
-			dsa_nss_defunct();
+			dsa_nss_defunct_pending();
 		break;
 	default:
 		break;
@@ -909,7 +917,7 @@ static int dsa_nss_switchdev_event(struct notifier_block *nb,
 	if (dsa_nss_port_of(dev, &upper) || netif_is_bridge_master(dev) ||
 	    netif_is_bridge_port(dev)) {
 		dsa_nss_schedule();
-		dsa_nss_defunct();
+		dsa_nss_defunct_pending();
 	}
 	return NOTIFY_DONE;
 }
@@ -991,6 +999,7 @@ static int __init qca_nss_qinq_init(void)
 	ret = register_switchdev_blocking_notifier(&dsa_nss_switchdev_nb);
 	if (ret) {
 		WRITE_ONCE(dsa_nss_stopping, true);
+		atomic_set(&dsa_nss_changed, 1);
 		unregister_netdevice_notifier(&dsa_nss_netdev_nb);
 		cancel_delayed_work_sync(&dsa_nss_work);
 		return ret;
@@ -1010,6 +1019,8 @@ static int __init qca_nss_qinq_init(void)
 static void __exit qca_nss_qinq_exit(void)
 {
 	WRITE_ONCE(dsa_nss_stopping, true);
+	/* Unregister replays netdev teardown with scheduling disabled. */
+	atomic_set(&dsa_nss_changed, 1);
 	unregister_switchdev_blocking_notifier(&dsa_nss_switchdev_nb);
 	unregister_netdevice_notifier(&dsa_nss_netdev_nb);
 	debugfs_remove_recursive(dsa_nss_dentry);

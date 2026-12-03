@@ -179,9 +179,14 @@ int main(void) {
     dsa_nss_schedule();
     assert(dsa_nss_reconfiguring && !dsa_nss_retry_exhausted &&
            dsa_nss_retries == 0 && dsa_nss_generation == 1);
+    dsa_nss_defunct_pending();
+    assert(mock_defunct_count == 1);
     during_collect = dsa_nss_schedule;
     dsa_nss_work_fn(NULL);
     during_collect = NULL;
+    assert(mock_defunct_count == 1 && dsa_nss_changed);
+    dsa_nss_defunct_pending();
+    assert(mock_defunct_count == 2);
     assert(dsa_nss_generation == 2 && dsa_nss_retries == 0);
     assert(dsa_nss_reconfiguring && !dsa_nss_retry_exhausted);
     mock_defunct_count = 0;
@@ -221,7 +226,7 @@ functions = r'''static int dsa_nss_collect(struct dsa_nss_want *w, int max) {
 ''' + '\n\n'.join(function(name) for name in (
     'dsa_nss_parent_ready', 'dsa_nss_lookup',
     'qca_nss_qinq_root_if_num', 'qca_nss_qinq_lookup',
-    'qca_nss_qinq_resolve', 'dsa_nss_resync',
+    'qca_nss_qinq_resolve', 'dsa_nss_defunct_pending', 'dsa_nss_resync',
     'dsa_nss_work_fn', 'dsa_nss_schedule'))
 with tempfile.TemporaryDirectory(prefix='qosmio-qinq-') as directory:
     path = Path(directory)
@@ -1087,6 +1092,7 @@ static struct dsa_port *dsa_nss_port_of(struct net_device *dev, bool *upper) {
     return (struct dsa_port *)&mock_order;
 }
 static void dsa_nss_schedule(void) {
+    dsa_nss_changed = 1;
     mock_schedule_order = ++mock_order;
     ++mock_schedule_count;
 }
@@ -1173,7 +1179,7 @@ int main(void) {
 }
 '''
 notifier_functions = '\n\n'.join(function(name) for name in (
-    'dsa_nss_is_bridge_upper', 'dsa_nss_netdev_event',
+    'dsa_nss_defunct_pending', 'dsa_nss_is_bridge_upper', 'dsa_nss_netdev_event',
     'dsa_nss_switchdev_event'))
 with tempfile.TemporaryDirectory(prefix='qosmio-notify-') as directory:
     path = Path(directory)
