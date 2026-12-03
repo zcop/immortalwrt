@@ -1,0 +1,141 @@
+--- a/frontends/nss/ecm_nss_non_ported_ipv6.c
++++ b/frontends/nss/ecm_nss_non_ported_ipv6.c
+@@ -29,6 +29,10 @@
+ #include <linux/pkt_sched.h>
+ #include <linux/string.h>
+ #include <net/ip6_route.h>
++#ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
++#include <net/ip6_tunnel.h>
++#include <net/rtnetlink.h>
++#endif
+ #include <net/ip6_fib.h>
+ #include <net/addrconf.h>
+ #include <net/ipv6.h>
+@@ -307,6 +311,66 @@
+ 	ecm_front_end_connection_deref(feci);
+ 	ecm_db_connection_deref(ci);
+ }
++
++#ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
++/* A point-to-point DS-Lite outer flow uses one registered tunnel node and
++ * one standalone QinQ Ethernet port. The tunnel must bind the actual WAN.
++ */
++static int ecm_nss_dslite_qinq_side(struct ecm_db_connection_instance *ci,
++	struct ecm_db_iface_instance *wire[], int wire_first,
++	struct ecm_db_iface_instance *peer[], int peer_first,
++	struct ecm_nss_qinq_side *side)
++{
++	struct net_device *wan, *tun;
++	struct ip6_tnl *tunnel;
++	ip_addr_t local, remote, src, dst;
++	int outer, ret = 0;
++
++	if (ecm_db_connection_protocol_get(ci) != IPPROTO_IPIP ||
++	    !ecm_db_connection_is_routed_get(ci) ||
++	    peer_first != ECM_DB_IFACE_HEIRARCHY_MAX - 1 ||
++	    ecm_db_iface_type_get(peer[peer_first]) != ECM_DB_IFACE_TYPE_TUNIPIP6)
++		return 0;
++	wan = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(wire[wire_first]));
++	if (!wan)
++		return -ENODEV;
++	if (!ecm_nss_qinq_is_port(wan) && !ecm_nss_qinq_is_upper(wan))
++		goto out_wan;
++
++	ret = -EOPNOTSUPP;
++	if (wire_first != ECM_DB_IFACE_HEIRARCHY_MAX - 1 ||
++	    !ecm_nss_qinq_is_port(wan) || netdev_master_upper_dev_get_rcu(wan) ||
++	    !netif_running(wan) || !netif_carrier_ok(wan))
++		goto out_wan;
++	tun = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(peer[peer_first]));
++	if (!tun)
++		goto out_wan;
++	if (tun->type != ARPHRD_TUNNEL6 || !tun->rtnl_link_ops ||
++	    strcmp(tun->rtnl_link_ops->kind, "ip6tnl") || !netif_running(tun))
++		goto out_tunnel;
++	tunnel = netdev_priv(tun);
++	if (READ_ONCE(tunnel->parms.proto) != IPPROTO_IPIP ||
++	    READ_ONCE(tunnel->parms.link) != wan->ifindex ||
++	    READ_ONCE(tunnel->parms.collect_md) || READ_ONCE(tunnel->encap.type))
++		goto out_tunnel;
++	outer = nss_cmn_get_interface_number_by_dev_and_type(tun,
++		NSS_DYNAMIC_INTERFACE_TYPE_TUNIPIP6_OUTER);
++	if (outer < 0 || outer != ecm_db_iface_ae_interface_identifier_get(peer[peer_first]))
++		goto out_tunnel;
++	ECM_NIN6_ADDR_TO_IP_ADDR(local, tunnel->parms.laddr);
++	ECM_NIN6_ADDR_TO_IP_ADDR(remote, tunnel->parms.raddr);
++	ecm_db_connection_address_get(ci, ECM_DB_OBJ_DIR_FROM, src);
++	ecm_db_connection_address_get(ci, ECM_DB_OBJ_DIR_TO, dst);
++	if ((ECM_IP_ADDR_MATCH(src, local) && ECM_IP_ADDR_MATCH(dst, remote)) ||
++	    (ECM_IP_ADDR_MATCH(src, remote) && ECM_IP_ADDR_MATCH(dst, local)))
++		ret = ecm_nss_qinq_side_get(ci, wire, wire_first, side, NULL);
++out_tunnel:
++	dev_put(tun);
++out_wan:
++	dev_put(wan);
++	return ret;
++}
++#endif
+ 
+ /*
+  * ecm_nss_non_ported_ipv6_connection_accelerate()
+@@ -339,6 +403,10 @@
+ 	int32_t list_index;
+ 	int32_t interface_type_counts[ECM_DB_IFACE_TYPE_COUNT];
+ 	bool rule_invalid;
++#ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
++	struct ecm_nss_qinq_side from_qinq, to_qinq;
++	int from_status, to_status;
++#endif
+ 	ip_addr_t src_ip;
+ 	ip_addr_t dest_ip;
+ 	ecm_front_end_acceleration_mode_t result_mode;
+@@ -416,6 +484,28 @@
+ 	to_nss_iface = to_ifaces[to_ifaces_first];
+ 	from_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(from_nss_iface);
+ 	to_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(to_nss_iface);
++#ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
++	rcu_read_lock();
++	from_status = ecm_nss_dslite_qinq_side(feci->ci, from_ifaces, from_ifaces_first,
++					       to_ifaces, to_ifaces_first, &from_qinq);
++	to_status = ecm_nss_dslite_qinq_side(feci->ci, to_ifaces, to_ifaces_first,
++					     from_ifaces, from_ifaces_first, &to_qinq);
++	rcu_read_unlock();
++	if (from_status < 0 || to_status < 0) {
++		ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
++		ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
++		if (from_status == -EAGAIN || to_status == -EAGAIN) {
++			kfree(nim);
++			ecm_nss_ipv6_accel_pending_clear(feci, ECM_FRONT_END_ACCELERATION_MODE_DECEL);
++			return;
++		}
++		goto non_ported_accel_bad_rule;
++	}
++	if (from_status > 0)
++		from_nss_iface_id = from_qinq.physical;
++	if (to_status > 0)
++		to_nss_iface_id = to_qinq.physical;
++#endif
+ 	if ((from_nss_iface_id < 0) || (to_nss_iface_id < 0)) {
+ 		DEBUG_TRACE("%px: from_nss_iface_id: %d, to_nss_iface_id: %d\n", feci, from_nss_iface_id, to_nss_iface_id);
+ 		ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+@@ -979,6 +1069,20 @@
+ 		goto non_ported_accel_bad_rule;
+ 	}
+ 
++#ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
++	if (from_status > 0) {
++		nircm->nexthop_rule.flow_nexthop = from_qinq.leaf;
++		nircm->vlan_primary_rule.ingress_vlan_tag = from_qinq.outer;
++		nircm->vlan_secondary_rule.ingress_vlan_tag = from_qinq.inner;
++		nircm->valid_flags |= NSS_IPV6_RULE_CREATE_VLAN_VALID;
++	}
++	if (to_status > 0) {
++		nircm->nexthop_rule.return_nexthop = to_qinq.leaf;
++		nircm->vlan_primary_rule.egress_vlan_tag = to_qinq.outer;
++		nircm->vlan_secondary_rule.egress_vlan_tag = to_qinq.inner;
++		nircm->valid_flags |= NSS_IPV6_RULE_CREATE_VLAN_VALID;
++	}
++#endif
+ 	/*
+ 	 * Routed or bridged?
+ 	 */

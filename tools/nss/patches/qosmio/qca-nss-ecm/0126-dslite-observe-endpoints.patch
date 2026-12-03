@@ -1,0 +1,154 @@
+--- a/frontends/cmn/ecm_ipv6.c
++++ b/frontends/cmn/ecm_ipv6.c
+@@ -47,6 +47,7 @@
+ #include <linux/vmalloc.h>
+ 
+ #include <net/ip6_tunnel.h>
++#include <net/rtnetlink.h>
+ #include <linux/inetdevice.h>
+ #include <linux/if_arp.h>
+ #include <linux/netfilter_ipv6.h>
+@@ -1592,6 +1593,33 @@
+ 	return upper && (upper == bridge) && !ecm_ipv6_dev_has_ipaddr(lower);
+ }
+ 
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++static bool qinq_dslite;
++module_param(qinq_dslite, bool, 0444);
++MODULE_PARM_DESC(qinq_dslite, "Accelerate point-to-point DS-Lite over a standalone QinQ WAN");
++
++/* The tunnel must bind the observed underlay and both configured endpoints. */
++static bool ecm_ipv6_dslite_match(struct net_device *tun, struct net_device *wan,
++		const struct in6_addr *local, const struct in6_addr *remote)
++{
++	const struct ip6_tnl *t;
++
++	if (!tun || !wan || !netif_running(tun) || !netif_running(wan) ||
++	    !ecm_nss_qinq_is_port(wan) || netdev_master_upper_dev_get_rcu(wan) ||
++	    tun->type != ARPHRD_TUNNEL6 || !tun->rtnl_link_ops ||
++	    strcmp(tun->rtnl_link_ops->kind, "ip6tnl") ||
++	    (tun->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD) ||
++	    (wan->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD))
++		return false;
++	t = netdev_priv(tun);
++	return READ_ONCE(t->parms.link) == wan->ifindex &&
++	       READ_ONCE(t->parms.proto) == IPPROTO_IPIP &&
++	       !READ_ONCE(t->parms.collect_md) && !READ_ONCE(t->encap.type) &&
++	       ipv6_addr_equal(&t->parms.laddr, local) &&
++	       ipv6_addr_equal(&t->parms.raddr, remote);
++}
++#endif
++
+ /*
+  * ecm_ipv6_post_routing_hook()
+  *	Called for IP packets that are going out to interfaces after IP routing stage.
+@@ -1668,6 +1696,14 @@
+ 	 * Identify interface from where this packet came
+ 	 */
+ 	in = dev_get_by_index(&init_net, skb->skb_iif);
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++	/* ip6_tnl_xmit clears skb_iif. ip6_output retains the tunnel in nhs->in. */
++	if (qinq_dslite && !in && ipv6_hdr(skb)->nexthdr == IPPROTO_IPIP &&
++	    ecm_ipv6_dslite_match(nhs->in, out, &ipv6_hdr(skb)->saddr, &ipv6_hdr(skb)->daddr)) {
++		in = nhs->in;
++		dev_hold(in);
++	}
++#endif
+ 	if (unlikely(!in)) {
+ 		/*
+ 		 * Locally sourced packets are not processed in ECM.
+@@ -2041,11 +2077,68 @@
+ 	return result;
+ }
+ 
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++/* Observe a locally delivered DS-Lite reply after the input firewall.
++ * The standard postrouting hook has no input interface on the outer packet.
++ */
++static unsigned int ecm_ipv6_dslite_input(void *priv, struct sk_buff *skb,
++		const struct nf_hook_state *state)
++{
++	struct net_device *in = state->in, *tun = NULL;
++	const struct ipv6hdr *hdr = ipv6_hdr(skb);
++	struct ecm_db_iface_instance *ifaces[ECM_DB_IFACE_HEIRARCHY_MAX];
++	struct ecm_db_connection_instance *ci;
++	enum ip_conntrack_info ctinfo;
++	struct nf_conn *ct;
++	ip_addr_t local, remote;
++	int first;
++
++	if (!qinq_dslite || hdr->nexthdr != IPPROTO_IPIP || !in ||
++	    skb->pkt_type != PACKET_HOST || skb->data != skb_network_header(skb) ||
++	    READ_ONCE(ecm_front_end_ipv6_stopped) || !ecm_nss_qinq_is_port(in) ||
++	    secpath_exists(skb) || !xfrm6_policy_check(NULL, XFRM_POLICY_IN, skb))
++		return NF_ACCEPT;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (!ct || ctinfo != IP_CT_ESTABLISHED_REPLY || !nf_ct_is_confirmed(ct) ||
++	    (ct->status & IPS_NAT_MASK))
++		return NF_ACCEPT;
++
++	/* Only the outgoing packet can establish the tunnel-side hierarchy. */
++	ECM_NIN6_ADDR_TO_IP_ADDR(local, hdr->daddr);
++	ECM_NIN6_ADDR_TO_IP_ADDR(remote, hdr->saddr);
++	ci = ecm_db_connection_find_and_ref(local, remote, IPPROTO_IPIP, 0, 0);
++	if (!ci)
++		return NF_ACCEPT;
++	first = ecm_db_connection_interfaces_get_and_ref(ci, ifaces, ECM_DB_OBJ_DIR_FROM);
++	if (first == ECM_DB_IFACE_HEIRARCHY_MAX - 1 &&
++	    ecm_db_iface_type_get(ifaces[first]) == ECM_DB_IFACE_TYPE_TUNIPIP6)
++		tun = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(ifaces[first]));
++	ecm_db_connection_interfaces_deref(ifaces, first);
++	ecm_db_connection_deref(ci);
++
++	if (tun) {
++		if (ecm_ipv6_dslite_match(tun, in, &hdr->daddr, &hdr->saddr))
++			ecm_ipv6_ip_process(tun, in, NULL, NULL, true, true, false, skb, 0);
++		dev_put(tun);
++	}
++	return NF_ACCEPT;
++}
++#endif
++
+ /*
+  * struct nf_hook_ops ecm_ipv6_netfilter_routing_hooks[]
+  *	Hooks into netfilter routing packet monitoring points.
+  */
+ static struct nf_hook_ops ecm_ipv6_netfilter_routing_hooks[] __read_mostly = {
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++	{
++		.hook = ecm_ipv6_dslite_input,
++		.pf = PF_INET6,
++		.hooknum = NF_INET_LOCAL_IN,
++		.priority = NF_IP6_PRI_LAST,
++	},
++#endif
+ 	/*
+ 	 * Post routing hook is used to monitor packets going to interfaces that are NOT bridged in some way, e.g. packets to the WAN.
+ 	 */
+--- a/frontends/ecm_front_end_ipv6.c
++++ b/frontends/ecm_front_end_ipv6.c
+@@ -194,6 +194,13 @@
+ 		 * Print the extracted information for debug purpose.
+ 		 */
+ 		rt_iif_dev = dev_get_by_index(&init_net, skb->skb_iif);
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++		if (!rt_iif_dev && in_dev->type == ARPHRD_TUNNEL6 &&
++		    ipv6_hdr(skb)->nexthdr == IPPROTO_IPIP && out_dev == dst->dev) {
++			rt_iif_dev = in_dev;
++			dev_hold(rt_iif_dev);
++		}
++#endif
+ 		if (!rt_iif_dev) {
+ 			DEBUG_WARN("No rt_iif dev\n");
+ 			return false;
+--- a/frontends/include/ecm_front_end_ipv6.h
++++ b/frontends/include/ecm_front_end_ipv6.h
+@@ -99,3 +99,7 @@
+ extern int ecm_front_end_ipv6_init(struct dentry *dentry);
+ extern void ecm_front_end_ipv6_exit(void);
+ 
++
++#if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
++bool ecm_nss_qinq_is_port(struct net_device *dev);
++#endif

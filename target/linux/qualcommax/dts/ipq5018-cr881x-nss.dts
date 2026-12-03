@@ -62,6 +62,7 @@
 		qcom,max-frequency = <1000000000>;
 		qcom,ipv4-enabled;
 		qcom,ipv6-enabled;
+		qcom,tunipip6-enabled;
 		qcom,pppoe-enabled;
 		/* Initialize wifili handlers and the external-radio interface pool. */
 		qcom,wlan-dataplane-offload-enabled;
