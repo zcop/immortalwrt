@@ -486,8 +486,8 @@ static int dsa_nss_lookup(int phys_if, u16 svid, u16 vid)
 	for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
 		const struct dsa_nss_node *n = &dsa_nss_nodes[i];
 
-		if (n->ready && dsa_nss_parent_ready(n) && n->if_num >= 0 && n->svid == svid && n->vid == vid &&
-		    n->phys_if == phys_if) {
+		if (n->ready && n->svid == svid && n->vid == vid &&
+		    n->phys_if == phys_if && n->if_num >= 0 && dsa_nss_parent_ready(n)) {
 			if_num = n->if_num;
 			break;
 		}
@@ -562,9 +562,9 @@ int qca_nss_qinq_resolve(struct net_device *conduit, u16 svid, u16 *vid)
 	for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
 		struct dsa_nss_node *n = &dsa_nss_nodes[i];
 
-		if (!n->ready || !dsa_nss_parent_ready(n) || n->if_num < 0 || !n->vid ||
+		if (!n->ready || n->if_num < 0 || !n->vid ||
 		    n->phys_if != phys_if || n->svid != svid ||
-		    (*vid && n->vid != *vid))
+		    (*vid && n->vid != *vid) || !dsa_nss_parent_ready(n))
 			continue;
 		if (result >= 0 && selected != n->vid) {
 			result = -1;
