@@ -87,6 +87,7 @@ static struct dsa_nss_node dsa_nss_nodes[DSA_NSS_MAX_NODES];
 #define vlan_dev_real_dev(d) ((d)->real)
 #define netif_is_bridge_master(d) ((d)->is_bridge)
 static bool dsa_nss_waiting_phys, dsa_nss_reconfiguring, mock_waiting;
+static bool dsa_nss_incomplete, dsa_nss_truncated;
 static bool dsa_nss_stopping, dsa_nss_retry_exhausted;
 static unsigned int dsa_nss_retries, dsa_nss_generation;
 static int dsa_nss_resyncs, dsa_nss_changed, mock_defunct_count;
@@ -199,8 +200,19 @@ int main(void) {
     dsa_nss_changed = 0;
     dsa_nss_retries = DSA_NSS_MAX_RETRIES;
     dsa_nss_work_fn(NULL);
-    assert(dsa_nss_reconfiguring && dsa_nss_retry_exhausted);
+    assert(!dsa_nss_reconfiguring && dsa_nss_incomplete && dsa_nss_retry_exhausted);
     vid = 0; assert(qca_nss_qinq_resolve(&lan, 3073, &vid) == -1);
+    node(0, 1, 3072, 0, 100, -1);
+    node(1, 1, 3072, 10, 101, 100);
+    vid = 10; assert(qca_nss_qinq_resolve(&lan, 3072, &vid) == 101);
+    vid = 0; assert(qca_nss_qinq_resolve(&lan, 3072, &vid) == -1);
+    vid = 20; assert(qca_nss_qinq_resolve(&lan, 3072, &vid) == -1);
+    dsa_nss_retry_exhausted = false;
+    assert(qca_nss_qinq_resolve(&lan, 3072, &vid) == -EAGAIN);
+    dsa_nss_incomplete = false;
+    dsa_nss_truncated = true;
+    vid = 0; assert(qca_nss_qinq_resolve(&lan, 3072, &vid) == -1);
+    dsa_nss_truncated = false;
     dsa_nss_schedule();
     assert(!dsa_nss_retry_exhausted);
     dsa_nss_reconfiguring = false;
@@ -209,7 +221,7 @@ int main(void) {
 
     clear_nodes(); mock_waiting = true; dsa_nss_changed = 1;
     assert(dsa_nss_resync(dsa_nss_generation));
-    assert(dsa_nss_reconfiguring && mock_defunct_count == 1);
+    assert(!dsa_nss_reconfiguring && dsa_nss_incomplete && mock_defunct_count == 1);
     mock_waiting = false;
     assert(!dsa_nss_resync(dsa_nss_generation));
     assert(!dsa_nss_reconfiguring && mock_defunct_count == 1);

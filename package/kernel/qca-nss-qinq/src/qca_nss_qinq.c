@@ -81,7 +81,9 @@ static unsigned int dsa_nss_retries;
 static bool dsa_nss_waiting_phys;
 static bool dsa_nss_reconfiguring;
 static bool dsa_nss_stopping;
-static bool dsa_nss_retry_exhausted;	/* reconfiguring is no longer retryable */
+static bool dsa_nss_incomplete;
+static bool dsa_nss_truncated;
+static bool dsa_nss_retry_exhausted;	/* unresolved nodes are no longer retryable */
 static unsigned int dsa_nss_generation;	/* bumped by every schedule */
 static atomic_t dsa_nss_changed = ATOMIC_INIT(1);
 
@@ -322,6 +324,7 @@ static bool dsa_nss_want_add(struct dsa_nss_want *want, int *n, int max,
 		    want[i].phys_if == phys_if)
 			return true;	/* the bridge already has its entry */
 	if (*n == max) {
+		dsa_nss_truncated = true;
 		pr_warn_once("qca-nss-qinq: more than %d nodes wanted, rest ignored\n", max);
 		return false;
 	}
@@ -563,11 +566,13 @@ int qca_nss_qinq_resolve(struct net_device *conduit, u16 svid, u16 *vid)
 	spin_lock_bh(&dsa_nss_table_lock);
 	if (READ_ONCE(dsa_nss_stopping))
 		goto out;
-	if (dsa_nss_reconfiguring) {
+	if (dsa_nss_reconfiguring || (!*vid && dsa_nss_incomplete)) {
 		if (!dsa_nss_retry_exhausted)
 			result = -EAGAIN;
 		goto out;
 	}
+	if (!*vid && dsa_nss_truncated)
+		goto out;
 	for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
 		struct dsa_nss_node *n = &dsa_nss_nodes[i];
 
@@ -584,6 +589,8 @@ int qca_nss_qinq_resolve(struct net_device *conduit, u16 svid, u16 *vid)
 	}
 	if (result >= 0)
 		*vid = selected;
+	else if (dsa_nss_incomplete && !dsa_nss_retry_exhausted)
+		result = -EAGAIN;
 out:
 	spin_unlock_bh(&dsa_nss_table_lock);
 	return result;
@@ -638,7 +645,7 @@ static bool dsa_nss_root_wanted(const struct dsa_nss_node *root,
 static bool dsa_nss_resync(unsigned int generation)
 {
 	struct dsa_nss_want want[DSA_NSS_MAX_NODES];
-	bool again = false;
+	bool again = false, drain_on_removal;
 	int nwant, i, j;
 
 	atomic_inc(&dsa_nss_resyncs);
@@ -646,9 +653,12 @@ static bool dsa_nss_resync(unsigned int generation)
 	mutex_lock(&dsa_nss_lock);
 
 	spin_lock_bh(&dsa_nss_table_lock);
+	drain_on_removal = !dsa_nss_reconfiguring && dsa_nss_incomplete;
 	dsa_nss_reconfiguring = true;
 	spin_unlock_bh(&dsa_nss_table_lock);
 	dsa_nss_defunct_pending();
+	/* Readers are excluded until this generation is published. */
+	dsa_nss_truncated = false;
 	dsa_nss_waiting_phys = false;
 	nwant = dsa_nss_collect(want, DSA_NSS_MAX_NODES);
 	again = dsa_nss_waiting_phys;
@@ -668,6 +678,10 @@ static bool dsa_nss_resync(unsigned int generation)
 			if (root && dsa_nss_root_wanted(root, want, nwant))
 				continue;
 		}
+		if (drain_on_removal) {
+			dsa_nss_defunct();
+			drain_on_removal = false;
+		}
 		dsa_nss_node_destroy(n, "topology changed");
 	}
 
@@ -677,6 +691,10 @@ static bool dsa_nss_resync(unsigned int generation)
 		if (n->if_num < 0 || !dsa_nss_is_root(n) ||
 		    dsa_nss_root_wanted(n, want, nwant))
 			continue;
+		if (drain_on_removal) {
+			dsa_nss_defunct();
+			drain_on_removal = false;
+		}
 		for (j = 0; j < DSA_NSS_MAX_NODES; j++) {
 			struct dsa_nss_node *l = &dsa_nss_nodes[j];
 
@@ -754,8 +772,10 @@ static bool dsa_nss_resync(unsigned int generation)
 	}
 
 	spin_lock_bh(&dsa_nss_table_lock);
-	if (generation == dsa_nss_generation)
-		dsa_nss_reconfiguring = again;
+	if (generation == dsa_nss_generation) {
+		dsa_nss_incomplete = again;
+		dsa_nss_reconfiguring = false;
+	}
 	spin_unlock_bh(&dsa_nss_table_lock);
 	mutex_unlock(&dsa_nss_lock);
 	rtnl_unlock();

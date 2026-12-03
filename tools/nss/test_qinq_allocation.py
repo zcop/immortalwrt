@@ -110,6 +110,7 @@ static struct dsa_nss_node dsa_nss_nodes[DSA_NSS_MAX_NODES];
 static fake_mutex_t dsa_nss_lock;
 static fake_spinlock_t dsa_nss_table_lock;
 static unsigned int dsa_nss_generation;
+static bool dsa_nss_incomplete, dsa_nss_truncated, dsa_nss_stopping;
 static bool dsa_nss_reconfiguring, dsa_nss_waiting_phys;
 static fake_atomic_t dsa_nss_changed = { .v = 1 };
 static fake_atomic_t dsa_nss_resyncs, dsa_nss_alloc_failures;
@@ -453,6 +454,7 @@ static void fixtures_reset(void)
 	register_ok = true;
 	release_result = RELEASE_OK;
 	memset(dsa_nss_unconfirmed, 0, sizeof(dsa_nss_unconfirmed));
+	dsa_nss_incomplete = false;
 	fail_stage = 0;
 	dsa_nss_reconfiguring = false;
 	dsa_nss_waiting_phys = false;
@@ -728,6 +730,34 @@ static void test_shortage_recovery(void)
 	printf("PASS: shortage retries, then roots-before-leaves recovery\n");
 }
 
+static void test_partial_reconciliation(void)
+{
+	int healthy;
+
+	fixtures_reset();
+	want_add(3072, 0, 3, &lan1);
+	want_add(3073, 0, 3, &lan2);
+	want_add(3072, 35, 3, &lan1);
+	want_add(3073, 35, 3, &lan2);
+	alloc_limit = 3;
+	if (!dsa_nss_resync(dsa_nss_generation))
+		fail("missing leaf did not request a retry");
+	healthy = dsa_nss_lookup(3, 3072, 35);
+	if (healthy < 0 || dsa_nss_lookup(3, 3073, 35) >= 0)
+		fail("partial reconciliation did not isolate the missing leaf");
+	if (!dsa_nss_resync(dsa_nss_generation) || defuncts != 1 ||
+	    dsa_nss_lookup(3, 3072, 35) != healthy)
+		fail("retry disturbed a healthy mapping");
+	lan1.mtu++;
+	if (!dsa_nss_resync(dsa_nss_generation) || defuncts != 2 ||
+	    dsa_nss_lookup(3, 3072, 35) == healthy)
+		fail("stale published mapping survived a retry");
+	alloc_limit = 4;
+	if (dsa_nss_resync(dsa_nss_generation) || dsa_nss_lookup(3, 3073, 35) < 0)
+		fail("second port failed to recover");
+	dsa_nss_destroy_nodes(NULL, "cleanup");
+}
+
 static void test_idempotent_resync(void)
 {
 	int allocs, deallocs, unregisters, creates, destroys, root_if, leaf_if;
@@ -775,6 +805,7 @@ int main(void)
 	test_unconfirmed_release(ACK_LOST, false);
 	test_stage_failures();
 	test_shortage_recovery();
+	test_partial_reconciliation();
 	test_idempotent_resync();
 	struct net_device bridge = { .name = "bridge", .bridge = true };
 	struct net_device upper = { .name = "upper", .real = &bridge };
@@ -826,6 +857,7 @@ def compose(controller: Path, negative_control: bool) -> str:
         extract_function(src, "dsa_nss_destroy_nodes"),
         create,
         extract_function(src, "dsa_nss_parent_ready"),
+        extract_function(src, "dsa_nss_lookup"),
         extract_function(src, "dsa_nss_find_root"),
         extract_function(src, "dsa_nss_node_matches"),
         extract_function(src, "dsa_nss_root_wanted"),
