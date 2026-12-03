@@ -1,6 +1,6 @@
 # NSS + DSA features: CR881x and AX3000
 
-Reviewed: 2026-11-25. Hardware evidence covers Xiaomi CR8812DX with YT9215S
+Reviewed: 2026-12-03. Hardware evidence covers Xiaomi CR8812DX with YT9215S
 and Redmi AX3000 with QCA8337. Both use IPQ5018/QCN6122, native Qosmio NSS,
 firmware 12.2, LOW NSS memory and the 256 MiB ath11k allocation profiles.
 
@@ -141,9 +141,10 @@ remained NSS-accelerated.
 | NSS L2 bridge acceleration | Partial: one open 5 GHz AP client ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and paced WebRTC UDP confirmed in both directions on WAN and LAN3 conduits. WAN UDP payload and MAC-header checks span separate trials; LAN3 checks pass together. | Partial: 5 GHz AP ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and UDP on WAN and LAN conduits confirmed in both directions |
 | L2 bridge policy compatibility | Confirmed on WAN and LAN3 conduits with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated. | Confirmed on LAN conduit with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated |
 | Active ECM rules when a native bridge port is disabled | Dedicated port-state transition with active rules remains unvalidated. | Disabling WAN or LAN2 in the tested Wi-Fi bridge retired active IPv4 and IPv6 rules. IPv6 peer probes stopped and recovered after restoring forwarding. |
-| Routed IPv4 IPTV via NSS | Experimental on `nss-experiment`. One stream over native WAN reached two wired receivers. Leave, rejoin and final NSS rule withdrawal passed. Routed IPTV on `master` uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
+| Routed IPv4 IPTV via NSS | Experimental on `nss-experiment`. One stream over native WAN and one over WAN VLAN 35 each reached two wired receivers with the experimental YT921x backend. Leave, rejoin and final NSS rule withdrawal passed. Routed IPTV on `master` uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
 | NSS WAN QoS | Confirmed simultaneous upload and download shaping for accelerated IPv4 TCP on native WAN, WAN VLAN35, and single-session PPPoE untagged or over VLAN35/4094. Native WAN loaded latency improved. | Confirmed simultaneous upload and download shaping for IPv4 TCP on native WAN, WAN VLAN 35, and single-session PPPoE over VLAN 35. Untagged PPPoE download also passed with NSS CoDel. |
-| TUNIPIP6 / TUN6RD / GRE / L2TPv2 / PPTP / VXLAN | Excluded by current hierarchy mapping; no device acceptance | Excluded by current hierarchy mapping; no device acceptance |
+| DS-Lite (TUNIPIP6) | Opt-in. Native QinQ WAN, Ethernet LAN, bidirectional IPv4 UDP across an IPv6 AFTR underlay, inner and outer NSS counters, and software fallback confirmed. | Unvalidated |
+| TUN6RD / GRE / L2TPv2 / PPTP / VXLAN | Excluded by current hierarchy mapping; no device acceptance | Excluded by current hierarchy mapping; no device acceptance |
 | MAP-T | Disabled, unvalidated | Disabled, unvalidated |
 | NSS MATCH / MIRROR managers | Disabled, unvalidated | Disabled, unvalidated |
 | RMNET / PVXLAN / CLMAP | No device acceptance | No device acceptance |
@@ -157,10 +158,15 @@ also use a different engine from the NSS managers above.
 The initial QinQ L2 path admits known unicast between one Wi-Fi port and one
 DSA port in the same VLAN-unaware bridge. Both MACs must currently resolve to
 the selected forwarding ports. FDB changes and bridge-port lifecycle/policy
-events invalidate rules. Customer-tagged or VLAN-aware bridging, hairpin,
-isolated/locked ports and unsupported hierarchies retain host forwarding;
-same-switch LAN traffic retains switch forwarding. Broadcast and discovery
-remain on their existing bridge paths. UDP acceptance uses paced, unreliable
+events invalidate rules. For VLAN-filtering bridges, the ported IPv4/IPv6
+frontends also recognize one untagged Wi-Fi access VLAN and a wired port
+carrying that VID tagged. The live packet interfaces, access PVID, trunk
+membership and both VID-qualified FDB entries must agree. The trunk may
+carry other VIDs. MST, multiple Wi-Fi VLANs, hairpin, isolated/locked ports
+and unsupported hierarchies retain host forwarding. This extension has host
+coverage and awaits on-device acceptance. Same-switch LAN traffic retains
+switch forwarding. Broadcast and discovery remain on their existing bridge
+paths. UDP acceptance uses paced, unreliable
 WebRTC data channels with small and 1000-byte application messages under the
 default classifier policy; it does not establish raw full-MTU or peak UDP
 performance. Multi-client L2 acceptance remains open.
@@ -171,8 +177,10 @@ daemon. The downstream is one VLAN-unaware wired bridge with IGMPv2
 snooping and a local querier. Linux supplies the receiver set and the
 switch driver supplies the QinQ tags for one NSS output.
 
-On `nss-experiment`, CR881x builds with `CONFIG_DSA_YT921X_QINQ_MULTICAST=y`
-pass `qinq_multicast=1` when the driver loads. This reserves ACL block 46 for
+The CR881x switch backend is in commit `09146266151` on
+`nss-experiment`. To reproduce the tagged test, combine that backend with
+the tagged ECM ingress patch and build with
+`CONFIG_DSA_YT921X_QINQ_MULTICAST=y`. Such builds pass `qinq_multicast=1` when the driver loads. This reserves ACL block 46 for
 up to two IPv4 groups and leaves the ordinary QinQ steering rules in block 47.
 Each rule matches CPU8, private S-VID 4000, the native bridge C-VID and the
 full IPv4 group address. The driver verifies the destination bitmap and
@@ -189,11 +197,15 @@ while LAN1 continued. The last leave withdrew the firmware rule. Concurrent
 streams and startup behavior still need qualification.
 
 ECM resolves the upstream independently. It can use a native QinQ WAN
-port or a separate, registered NSS Ethernet MAC, either untagged or with
-one 802.1Q upper. The ingress and egress must use distinct NSS physical
-interfaces. The separate-MAC path awaits device validation. A tagged
-WAN upper on a DSA port, Wi-Fi bridge members and other unsupported
-configurations use software forwarding.
+port, a standalone QinQ WAN port with one live 802.1Q upper, or a separate
+registered NSS Ethernet MAC with or without one 802.1Q upper. For tagged
+DSA ingress, the outer tag selects the port and the inner tag carries the
+customer VID allowed by that switch's direct-VLAN policy. Ingress and egress
+must use distinct NSS physical interfaces. On CR881x, WAN VLAN 35 passed
+join, explicit IGMPv2 leave, rejoin and final rule withdrawal with two wired
+receivers. Each steady-state phase delivered all 250 numbered packets to
+each subscribed receiver. The AX3000 tagged ingress and separate-MAC paths
+await hardware acceptance. Wi-Fi bridge members use software forwarding.
 
 With the default ECM setting `accel_delay_pkts=1`, a verified one-way IPv4
 QinQ multicast path can qualify after two software-forwarded packets. With
@@ -201,6 +213,26 @@ bridge fast leave, the last receiver leaving withdrew the NSS rule. With
 fast leave disabled, NSS retained the rule while Linux retained the
 multicast route and withdrew it when Linux removed the route. Use an ECM
 module built against the same kernel configuration as the image.
+
+### DS-Lite on CR881x
+
+Build the NSS profile with `ds-lite`, `kmod-ip6-tunnel` and
+`kmod-qca-nss-drv-tunipip6`. Append `qinq_dslite=1` to the existing
+`options ecm` line in `/etc/modules.conf` before loading ECM. The
+parameter defaults to off. The CR881x NSS device tree enables the tunnel
+handler. Bind an IPv4-in-IPv6 tunnel to the standalone `wan` device with
+fixed local and remote IPv6 endpoints and `encaplimit none`. The test
+used a routed IPv4 LAN and NAT44 at the AFTR.
+
+Verify the IPv6 peer over the WAN first. Send distinct UDP payloads in
+both directions and capture IPv6 protocol 4 on the AFTR interface. In
+`ecm_dump.sh`, check `accel_mode=2` on both the inner IPv4 tuple and the
+outer IPv6 endpoint pair. Compare the per-tunnel inner and outer RX/TX
+counters in `/sys/kernel/debug/qca-nss-tunipip6/<device>` before and after
+traffic. For the software fallback check, delete the tunnel, unload
+`qca_nss_tunipip6`, recreate the Linux tunnel and repeat the payload test.
+WAN VLAN uppers, PPPoE underlays, dynamic AFTR selection and throughput
+remain unqualified.
 
 ### Wired WAN QoS
 
