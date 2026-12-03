@@ -19,6 +19,10 @@ commit or a long-term reliability qualification.
 - **Excluded:** the current adapter does not admit the interface hierarchy or flow.
 - **Disabled:** the NSS manager is not selected in the provided profiles.
 
+In debugfs, `qca-nss-qinq/status` lists `unconfirmed_release_if`
+when firmware release of an interface could not be confirmed. A subsequent
+allocation of that ID to this controller clears the entry.
+
 ## Routing and wireless
 
 | Feature | CR881x / YT9215S | AX3000 / QCA8337 |

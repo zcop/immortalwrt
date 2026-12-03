@@ -104,6 +104,8 @@ static inline bool ether_addr_equal(const u8 *a, const u8 *b) { return !memcmp(a
 """
 
 TABLE = r"""
+#define NSS_DYNAMIC_IF_START 0
+static bool dsa_nss_unconfirmed[1024];
 static struct dsa_nss_node dsa_nss_nodes[DSA_NSS_MAX_NODES];
 static fake_mutex_t dsa_nss_lock;
 static fake_spinlock_t dsa_nss_table_lock;
@@ -270,6 +272,9 @@ int nss_dynamic_interface_alloc_node(int type)
 	return f->num;
 }
 
+enum release_result { RELEASE_OK, SEND_FAILED, ACK_LOST };
+static enum release_result release_result;
+
 int nss_dynamic_interface_dealloc_node(int if_num, int type)
 {
 	struct fake_if *f = fake_if_find(if_num);
@@ -289,9 +294,11 @@ int nss_dynamic_interface_dealloc_node(int if_num, int type)
 	}
 	if (f->registered)
 		fail("dealloc of registered if_num %d", if_num);
-	f->live = false;
 	event(EV_DEALLOC, if_num);
-	return NSS_TX_SUCCESS;
+	if (release_result == SEND_FAILED)
+		return -1;
+	f->live = false;
+	return release_result == ACK_LOST ? -1 : NSS_TX_SUCCESS;
 }
 
 static bool register_ok = true;
@@ -444,6 +451,8 @@ static void fixtures_reset(void)
 	nevents = 0;
 	defuncts = 0;
 	register_ok = true;
+	release_result = RELEASE_OK;
+	memset(dsa_nss_unconfirmed, 0, sizeof(dsa_nss_unconfirmed));
 	fail_stage = 0;
 	dsa_nss_reconfiguring = false;
 	dsa_nss_waiting_phys = false;
@@ -595,6 +604,42 @@ static void test_register_failure(void)
 	printf("PASS: register failure releases slot and reference\n");
 }
 
+static void test_unconfirmed_release(enum release_result result, bool rollback)
+{
+	struct dsa_nss_want w = { 3072, 0, 3, &lan1 };
+	int id, ret;
+
+	fixtures_reset();
+	id = alloc_next;
+	register_ok = !rollback;
+	release_result = result;
+	ret = dsa_nss_node_create(&dsa_nss_nodes[0], &w, -1, w.ndev);
+	if (ret != (rollback ? -EIO : 0))
+		fail("unexpected create result %d", ret);
+	dsa_nss_destroy_nodes(NULL, "release");
+	dsa_nss_destroy_nodes(NULL, "repeat");
+	expect_free("unconfirmed release", 0);
+	expect_dev("unconfirmed release", &lan1, 0);
+	if (count_events(EV_DEALLOC) != 1 || dsa_nss_destroys.v ||
+	    !dsa_nss_unconfirmed[id - NSS_DYNAMIC_IF_START] ||
+	    fake_if_live_count() != (result == SEND_FAILED))
+		fail("incorrect unconfirmed release accounting for %d", id);
+
+	if (result == ACK_LOST) {
+		/* Firmware has freed the ID and now allocates it to us again. */
+		nfake_ifs = 0;
+		alloc_next = id;
+		register_ok = true;
+		release_result = RELEASE_OK;
+		if (dsa_nss_node_create(&dsa_nss_nodes[0], &w, -1, w.ndev) ||
+		    dsa_nss_unconfirmed[id - NSS_DYNAMIC_IF_START])
+			fail("fresh allocation did not resolve the old release");
+		dsa_nss_destroy_nodes(NULL, "fresh allocation");
+		if (dsa_nss_destroys.v != 1)
+			fail("confirmed release not counted");
+	}
+}
+
 static void test_stage_failures(void)
 {
 	int stage;
@@ -724,6 +769,10 @@ int main(void)
 {
 	test_alloc_failure();
 	test_register_failure();
+	test_unconfirmed_release(SEND_FAILED, true);
+	test_unconfirmed_release(SEND_FAILED, false);
+	test_unconfirmed_release(ACK_LOST, true);
+	test_unconfirmed_release(ACK_LOST, false);
 	test_stage_failures();
 	test_shortage_recovery();
 	test_idempotent_resync();
@@ -771,6 +820,7 @@ def compose(controller: Path, negative_control: bool) -> str:
 
     functions = [
         extract_function(src, "dsa_nss_is_root"),
+        extract_function(src, "dsa_nss_release"),
         extract_function(src, "dsa_nss_node_destroy"),
         extract_function(src, "dsa_nss_node_owned_by"),
         extract_function(src, "dsa_nss_destroy_nodes"),

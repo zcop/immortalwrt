@@ -137,6 +137,8 @@ typedef int fake_spinlock_t;
 """
 
 TABLE = r"""
+#define NSS_DYNAMIC_IF_START 0
+static bool dsa_nss_unconfirmed[1024];
 static struct dsa_nss_node dsa_nss_nodes[DSA_NSS_MAX_NODES];
 static fake_spinlock_t dsa_nss_table_lock;
 static fake_atomic_t dsa_nss_destroys;
@@ -460,6 +462,7 @@ def compose(controller: Path, destroy_override: Path | None) -> str:
     functions = [
         extract_function(src, "dsa_nss_is_root"),
         extract_function(src, "dsa_nss_node_owned_by"),
+        extract_function(src, "dsa_nss_release"),
         extract_function(src, "dsa_nss_node_destroy"),
     ]
     destroy = extract_function(src, "dsa_nss_destroy_nodes")

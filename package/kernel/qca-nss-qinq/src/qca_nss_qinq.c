@@ -115,6 +115,24 @@ static bool dsa_nss_is_root(const struct dsa_nss_node *n)
  * ===== firmware node create / destroy (dsa_nss_lock held) =====
  */
 
+/* An unsuccessful deallocation may have reached firmware. Retain the ID
+ * for diagnostics, but never deallocate it again on that evidence alone.
+ * A fresh allocation of the same ID resolves the previous uncertainty.
+ * Access is serialized by dsa_nss_lock.
+ */
+static bool dsa_nss_unconfirmed[NSS_MAX_DYNAMIC_INTERFACES];
+
+static bool dsa_nss_release(int if_num)
+{
+	if (nss_dynamic_interface_dealloc_node(if_num, NSS_DYNAMIC_INTERFACE_TYPE_VLAN) ==
+	    NSS_TX_SUCCESS)
+		return true;
+
+	dsa_nss_unconfirmed[if_num - NSS_DYNAMIC_IF_START] = true;
+	pr_warn("qca-nss-qinq: firmware release of VLAN interface %d unconfirmed\n", if_num);
+	return false;
+}
+
 static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 {
 	if (n->if_num < 0)
@@ -128,17 +146,14 @@ static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 	pr_info("qca-nss-qinq: %s: drop vlan node if_num %d svid %u vid %u (%s)\n",
 		netdev_name(n->ndev), n->if_num, n->svid, n->vid, why);
 	nss_unregister_vlan_if(n->if_num);
-	if (nss_dynamic_interface_dealloc_node(n->if_num,
-			NSS_DYNAMIC_INTERFACE_TYPE_VLAN) != NSS_TX_SUCCESS)
-		pr_warn("qca-nss-qinq: %s: dealloc of if_num %d failed\n",
-			netdev_name(n->ndev), n->if_num);
+	if (dsa_nss_release(n->if_num))
+		atomic_inc(&dsa_nss_destroys);
 	dev_put(n->ndev);
 	n->ndev = NULL;
 	spin_lock_bh(&dsa_nss_table_lock);
 	n->if_num = -1;
 	n->parent_if_num = -1;
 	spin_unlock_bh(&dsa_nss_table_lock);
-	atomic_inc(&dsa_nss_destroys);
 }
 
 /*
@@ -198,6 +213,7 @@ static int dsa_nss_node_create(struct dsa_nss_node *n,
 		return -EAGAIN;
 	}
 
+	dsa_nss_unconfirmed[if_num - NSS_DYNAMIC_IF_START] = false;
 	if (w->vid)
 		tag = (ETH_P_8021Q << 16) | w->vid;
 	else
@@ -216,8 +232,7 @@ static int dsa_nss_node_create(struct dsa_nss_node *n,
 	if (!nss_register_vlan_if(if_num, NULL, binding, 0, n)) {
 		pr_warn("qca-nss-qinq: %s: register of if_num %d failed\n",
 			netdev_name(ndev), if_num);
-		nss_dynamic_interface_dealloc_node(if_num,
-					NSS_DYNAMIC_INTERFACE_TYPE_VLAN);
+		dsa_nss_release(if_num);
 		dev_put(ndev);
 		n->ndev = NULL;
 		n->parent_if_num = -1;
@@ -922,6 +937,9 @@ static int dsa_nss_status_show(struct seq_file *m, void *v)
 			   n->parent_if_num, n->phys_if, n->mtu, n->mac);
 		nodes++;
 	}
+	for (i = 0; i < NSS_MAX_DYNAMIC_INTERFACES; i++)
+		if (dsa_nss_unconfirmed[i])
+			seq_printf(m, "unconfirmed_release_if=%d\n", NSS_DYNAMIC_IF_START + i);
 	mutex_unlock(&dsa_nss_lock);
 	seq_printf(m, "mode=port-id tpid=%#x nodes=%d resyncs=%d creates=%d destroys=%d alloc_failures=%d retries_pending=%u\n",
 		   port_id_tpid, nodes,
