@@ -1,0 +1,66 @@
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -142,6 +142,8 @@
+ #endif
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++bool br_vlan_port_fdb_matches_rcu(const struct net_device *dev, const u8 *addr,
++				   u16 vid, bool single_vlan);
+ bool br_vlan_enabled(const struct net_device *dev);
+ int br_vlan_get_pvid(const struct net_device *dev, u16 *p_pvid);
+ int br_vlan_get_pvid_rcu(const struct net_device *dev, u16 *p_pvid);
+@@ -159,6 +161,12 @@
+ extern int br_vlan_update_stats(struct net_device* dev, u32 vid, u64 rx_bytes, u64 rx_packets, u64 tx_bytes, u64 tx_packets);
+ extern int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid, struct bridge_vlan_info *p_vinfo);
+ #else
++static inline bool br_vlan_port_fdb_matches_rcu(const struct net_device *dev, const u8 *addr,
++				   u16 vid, bool single_vlan)
++{
++	return false;
++}
++
+ static inline bool br_vlan_enabled(const struct net_device *dev)
+ {
+ 	return false;
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -1727,6 +1727,28 @@
+ }
+ EXPORT_SYMBOL_GPL(br_vlan_get_info_rcu);
+ 
++/* Caller holds RCU. Match the exact VID and forwarding port in the FDB. */
++bool br_vlan_port_fdb_matches_rcu(const struct net_device *dev, const u8 *addr,
++				   u16 vid, bool single_vlan)
++{
++	struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_fdb_entry *f;
++	struct net_bridge_vlan *v;
++
++	if (!p)
++		return false;
++	vg = nbp_vlan_group_rcu(p);
++	if (!vg || (single_vlan && READ_ONCE(vg->num_vlans) != 1))
++		return false;
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_get_state(v) != BR_STATE_FORWARDING)
++		return false;
++	f = br_fdb_find_rcu(p->br, addr, vid);
++	return f && !test_bit(BR_FDB_LOCAL, &f->flags) && READ_ONCE(f->dst) == p;
++}
++EXPORT_SYMBOL_GPL(br_vlan_port_fdb_matches_rcu);
++
+ static int br_vlan_is_bind_vlan_dev(const struct net_device *dev)
+ {
+ 	return is_vlan_dev(dev) &&
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -123,6 +123,8 @@
+ 		br_vlan_set_pvid_state(vg, state);
+ 
+ 	br_vlan_set_state(v, state);
++	if (!br_vlan_is_brentry(v))
++		call_netdevice_notifiers(NETDEV_CHANGEINFODATA, v->port->dev);
+ 	*changed = true;
+ 
+ 	return 0;

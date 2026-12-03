@@ -62,6 +62,8 @@ struct net_device {
     struct net_device *real, *master;
     struct dsa_port *dp;
     bool vlans[4096];
+    u16 pvid, untagged;
+    bool mst, vlan_blocked;
     struct net_device *vlan_uppers[8];
     int vlan_upper_count;
     bool running, carrier;
@@ -317,7 +319,19 @@ struct dsa_port {
     struct net_device *bridge, *user;
     int port, bridge_num;
 };
-struct bridge_vlan_info { u16 vid; };
+#define BRIDGE_VLAN_INFO_UNTAGGED 4
+#define BRIDGE_VLAN_INFO_PVID 2
+struct ethhdr { unsigned char h_source[6], h_dest[6]; };
+#define skb_mac_header_was_set(skb) true
+#define eth_hdr(skb) (&(skb)->eth)
+#define ether_addr_equal(a,b) (!memcmp((a),(b),6))
+struct sk_buff { struct ethhdr eth; struct net_device *dev; int skb_iif; u16 vlan_proto, tag; bool tagged; };
+#define skb_vlan_tag_present(skb) ((skb)->tagged)
+#define skb_vlan_tag_get(skb) ((skb)->tag)
+struct bridge_vlan_info { u16 vid, flags; };
+static int br_vlan_get_pvid_rcu(struct net_device *dev, u16 *pvid) { *pvid=dev->pvid; return 0; }
+static int br_vlan_get_proto(struct net_device *dev, u16 *proto) { *proto=dev->proto; return 0; }
+static bool br_mst_enabled(struct net_device *dev) { return dev->mst; }
 struct ecm_db_connection_instance { bool routed; unsigned char mac[2][6]; };
 typedef int ecm_db_iface_type_t;
 enum { ECM_DB_IFACE_TYPE_ETHERNET, ECM_DB_IFACE_TYPE_BRIDGE,
@@ -376,6 +390,16 @@ static struct net_device *br_port_dev_get(struct net_device *bridge, unsigned ch
     ++dev->refs;
     return dev;
 }
+static u16 mock_fdb_vid[2];
+static bool br_vlan_port_fdb_matches_rcu(struct net_device *dev, unsigned char *mac,
+                                         u16 vid, bool single_vlan) {
+    struct net_device *port = mac[5] == 1 ? mock_fdb_from : mock_fdb_to;
+    if (dev != port || dev->vlan_blocked || mock_fdb_vid[mac[5] != 1] != vid) return false;
+    if (single_vlan)
+        for (int i=1; i<VLAN_VID_MASK; i++)
+            if (i != vid && dev->vlans[i]) return false;
+    return true;
+}
 static struct net_device *netdev_master_upper_dev_get_rcu(struct net_device *dev) { return dev->master; }
 static struct net_device *netdev_master_upper_dev_get(struct net_device *dev) { return dev->master; }
 static struct dsa_port *dsa_port_from_netdev(struct net_device *dev) { return dev->dp; }
@@ -388,6 +412,8 @@ static u16 dsa_tag_8021q_bridge_vid(int id) { return 3088 + id; }
 static bool br_vlan_enabled(struct net_device *dev) { return dev->vlan_enabled; }
 static int br_vlan_get_info_rcu(struct net_device *dev, u16 vid,
                               struct bridge_vlan_info *info) {
+    info->flags = (dev->untagged == vid ? BRIDGE_VLAN_INFO_UNTAGGED : 0) |
+                  (dev->pvid == vid ? BRIDGE_VLAN_INFO_PVID : 0);
     info->vid = vid;
     return dev->vlans[vid] ? 0 : -ENOENT;
 }
@@ -456,53 +482,53 @@ static void test_unaware_bridge_upper(void) {
     ifaces[6] = &port_ii;
 
     ifaces[7] = &upper35_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1);
     assert(side.physical == 1 && side.leaf == 102 && side.outer == 0x88a80c00U && side.inner == 0x81000023U);
     assert(port.refs == 0 && upper35.refs == 0);
 
     dsa_nss_reconfiguring = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == -EAGAIN);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == -EAGAIN);
     assert(port.refs == 0 && upper35.refs == 0);
     dsa_nss_reconfiguring = false;
 
     ifaces[7] = &upper100_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 103 && side.inner == 0x81000064U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 103 && side.inner == 0x81000064U);
     ifaces[7] = &upper4094_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 104 && side.inner == 0x81000ffeU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 104 && side.inner == 0x81000ffeU);
 
     /* Several customer leaves: native still resolves the internal bridge VID. */
     ifaces[7] = &port_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.leaf == 101 && side.inner == 0x81000c11U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.leaf == 101 && side.inner == 0x81000c11U);
 
     /* The leaf key includes the port's NSS physical interface. */
     conduit.phys = 2;
     ifaces[7] = &upper35_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 111);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 111);
     conduit.phys = 1;
 
     mock_unpublish_upper(&bridge, &upper35);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     assert(port.refs == 0 && upper35.refs == 0);
     mock_publish_upper(&bridge, &upper35);
 
     upper35.real = &other;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper35.real = &bridge;
 
     upper35.master = &other;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper35.master = NULL;
 
     upper35.proto = 0x88a8;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper35.proto = 0x8100;
 
     upper35.vid = 3091;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper35.vid = 35;
 
     ifaces[5] = &port_ii; ifaces[6] = &upper35_ii; ifaces[7] = &stacked_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     assert(port.refs == 0 && upper35.refs == 0 && stacked.refs == 0);
     puts("PASS: actual ECM resolver selects exact unaware-bridge customer/native leaves and rejects stale/unrelated/mastered/S-tag/reserved/stacked uppers");
 }
@@ -525,64 +551,64 @@ int main(void) {
     ifaces[7] = &port_ii;
     clear_nodes(); node(0, 1, 3072, 0, 100, -1); node(1, 1, 3072, 3072, 101, 100);
     dsa_nss_reconfiguring = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == -EAGAIN);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == -EAGAIN);
     assert(port.refs == 0);
     dsa_nss_retry_exhausted = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == -ENOENT);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == -ENOENT);
     assert(port.refs == 0);
     dsa_nss_retry_exhausted = false;
     dsa_nss_stopping = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == -ENOENT);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == -ENOENT);
     assert(port.refs == 0);
     dsa_nss_stopping = false;
     dsa_nss_reconfiguring = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1);
     assert(side.physical == 1 && side.leaf == 101 && side.outer == 0x88a80c00U && side.inner == 0x81000c00U);
     dp.bridge = &bridge; dsa_nss_nodes[1].vid = 3089;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.inner == 0x81000c11U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.inner == 0x81000c11U);
     bridge.vlan_enabled = true; port.vlans[10] = true; dsa_nss_nodes[1].vid = 10;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.inner == 0x8100000aU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.inner == 0x8100000aU);
     port.vlans[20] = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) < 0); /* node cache still only VID10 */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) < 0); /* node cache still only VID10 */
     ifaces[6] = &port_ii; ifaces[7] = &upper_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     mock_publish_upper(&bridge, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.inner == 0x8100000aU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.inner == 0x8100000aU);
     upper.vid = 20;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     node(2, 1, 3072, 20, 102, 100);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 102 && side.inner == 0x81000014U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 102 && side.inner == 0x81000014U);
     port.vlans[20] = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     mock_unpublish_upper(&bridge, &upper);
     upper.real = &port;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* unsupported direct VLAN upper */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* unsupported direct VLAN upper */
     upper.real = &bridge; upper.vid = 10; upper_ii.type = ECM_DB_IFACE_TYPE_PPPOE;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper_ii.type = ECM_DB_IFACE_TYPE_VLAN; ci.routed = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ci.routed = true; ops.proto = 1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 0);
     ops.proto = 35; dp.bridge = NULL; ci.routed = true; upper.real = &port; upper.vid = 35;
     port.vlans[35] = true; ifaces[6] = &port_ii; ifaces[7] = &upper_ii;
     node(3, 1, 3072, 35, 103, 100); node(4, 1, 3072, 3072, 104, 100);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 103 && side.inner == 0x81000023U);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.outer == 0x88a80c00U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 103 && side.inner == 0x81000023U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.outer == 0x88a80c00U);
     ifaces[7] = &port_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.leaf == 104 && side.inner == 0x81000c00U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.leaf == 104 && side.inner == 0x81000c00U);
     ifaces[7] = &upper_ii; port.vlans[35] = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* stale leaf cannot authorize removed upper */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* stale leaf cannot authorize removed upper */
     port.vlans[35] = true; upper.master = &bridge;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.master = NULL; upper.proto = 0x88a8;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.proto = 0x8100; upper.vid = 36; port.vlans[36] = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* no ready VID36 leaf */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* no ready VID36 leaf */
     upper.vid = 35;
     struct net_device stacked = {.index = 4, .is_vlan = true, .real = &upper, .vid = 36, .proto = 0x8100};
     struct ecm_db_iface_instance stacked_ii = {.index = 4, .type = ECM_DB_IFACE_TYPE_VLAN};
     devices[4] = &stacked; ifaces[5] = &port_ii; ifaces[6] = &upper_ii; ifaces[7] = &stacked_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0 && stacked.refs == 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0 && stacked.refs == 0);
     assert(port.refs == 0 && bridge.refs == 0 && upper.refs == 0);
     test_unaware_bridge_upper();
     puts("PASS: actual ECM resolver handles standalone/bridge/L3 VLAN and rejects stale, ambiguous or unsupported paths");
@@ -593,57 +619,57 @@ int main(void) {
     node(1, 1, 3072, 3072, 101, 100);
     port.dp = &dp; devices[1] = &port; devices[2] = &bridge; devices[3] = &upper;
     dp.bridge = NULL; ifaces[7] = &port_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.leaf == 101);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.leaf == 101);
     dp.bridge = &bridge; port.master = &bridge; bridge.vlan_enabled = false; dsa_nss_nodes[1].vid = 3089;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.inner == 0x81000c11U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.inner == 0x81000c11U);
     bridge.vlan_enabled = true;
     memset(port.vlans, 0, sizeof(port.vlans)); port.vlans[10] = true; dsa_nss_nodes[1].vid = 10;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == 1 && side.inner == 0x8100000aU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == 1 && side.inner == 0x8100000aU);
     port.vlans[20] = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) < 0); /* ambiguous bare bridge */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) < 0); /* ambiguous bare bridge */
     upper.real = &bridge; upper.vid = 10; upper.proto = 0x8100;
     ifaces[6] = &port_ii; ifaces[7] = &upper_ii; upper_ii.type = ECM_DB_IFACE_TYPE_VLAN;
     mock_publish_upper(&bridge, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.inner == 0x8100000aU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.inner == 0x8100000aU);
     mock_unpublish_upper(&bridge, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* stale upper */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* stale upper */
     mock_publish_upper(&bridge, &upper); upper.master = &port;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.master = NULL; port.vlans[10] = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* stale leaf after membership removal */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* stale leaf after membership removal */
     port.vlans[10] = true; ci.routed = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ci.routed = true; upper.proto = 0x88a8;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.proto = 0x8100; mock_unpublish_upper(&bridge, &upper); ifaces[7] = &port_ii;
     bridge.vlan_enabled = false; dp.bridge = NULL; port.master = NULL; dsa_nss_nodes[1].vid = 3072;
     port.master = &bridge; /* A non-DSA bridge master, e.g. bond, is outside scope. */
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side) == -EOPNOTSUPP);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 7, &side, NULL) == -EOPNOTSUPP);
     port.master = NULL;
     upper.real = &port; upper.proto = 0x8100; upper.vid = 35;
     ifaces[6] = &port_ii; ifaces[7] = &upper_ii; upper_ii.type = ECM_DB_IFACE_TYPE_VLAN;
     ds.mock_user_port = &dp; ds.max_num_bridges = 7;
     mock_publish_upper(&port, &upper);
     node(2, 1, 3072, 35, 102, 100);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.leaf == 102 && side.inner == 0x81000023U);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.leaf == 102 && side.inner == 0x81000023U);
     mock_unpublish_upper(&port, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* stale FW leaf does not grant admission */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* stale FW leaf does not grant admission */
     mock_publish_upper(&port, &upper);
     port.features = 0;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     port.features = 1; upper.vid = 4094; dsa_nss_nodes[2].vid = 4094;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1 && side.inner == 0x81000ffeU);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1 && side.inner == 0x81000ffeU);
     upper.vid = 3072;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.vid = 35; dsa_nss_nodes[2].vid = 35; dp.bridge = &bridge; port.master = &bridge;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     dp.bridge = NULL; port.master = NULL; upper.master = &bridge;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.master = NULL; upper.proto = 0x88a8;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     upper.proto = 0x8100;
     upper_ii.type = ECM_DB_IFACE_TYPE_PPPOE;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == -EOPNOTSUPP);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == -EOPNOTSUPP);
     assert(port.refs == 0 && upper.refs == 0);
     puts("PASS: QCA direct and aware-bridge VLAN mapping, published uppers, exact membership and ambiguity checks; stale/mastered/S-tagged/PPP misuse rejected");
     return 0;
@@ -678,33 +704,33 @@ static void test_pppoe_hierarchy(void) {
     node(1, 1, 3072, 3072, 101, 100);
     node(2, 1, 3072, 35, 102, 100);
     ifaces[6] = &port_ii; ifaces[7] = &ppp_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1);
     assert(side.physical == 1 && side.leaf == 101 &&
            side.outer == 0x88a80c00U && side.inner == 0x81000c00U);
     ifaces[5] = &port_ii; ifaces[6] = &upper_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) == 1);
     assert(side.leaf == 102 && side.inner == 0x81000023U);
 
     dsa_nss_reconfiguring = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) == -EAGAIN);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) == -EAGAIN);
     dsa_nss_reconfiguring = false;
     port.vlans[35] = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     port.vlans[35] = true;
     ppp_ii.ae = 149; /* old registration must not name a new session */
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     ppp_ii.ae = 150; ppp.phys = -1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     ppp.phys = 150; ppp.flags = 0;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     ppp.flags = IFF_POINTOPOINT; ppp.type = 1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     ppp.type = ARPHRD_PPP; ci.routed = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0);
     ci.routed = true; ifaces[6] = &ppp_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* nested PPP */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* nested PPP */
     ifaces[6] = &upper_ii; ppp_ii.type = 99;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* tunnel */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* tunnel */
     assert(port.refs == 0 && upper.refs == 0 && ppp.refs == 0);
 
     /* QCA admits a native or one-customer-VLAN standalone PPPoE underlay. */
@@ -717,70 +743,70 @@ static void test_pppoe_hierarchy(void) {
     ppp.type = ARPHRD_PPP; ppp.flags = IFF_POINTOPOINT;
     dp.bridge = NULL; port.master = NULL;
     ifaces[5] = NULL; ifaces[6] = &port_ii; ifaces[7] = &ppp_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) == 1);
     assert(side.physical == 1 && side.leaf == 101 &&
            side.outer == 0x88a80c00U && side.inner == 0x81000c00U);
     ppp_ii.ae = 149;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ppp_ii.ae = 150; ppp.phys = -1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ppp.phys = 150; ppp.flags = 0;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ppp.flags = IFF_POINTOPOINT; ppp.type = 1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ppp.type = ARPHRD_PPP; ci.routed = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     ci.routed = true;
     ifaces[5] = &port_ii; ifaces[6] = &ppp_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* nested */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* nested */
     ifaces[6] = &upper_ii;
     ds.mock_user_port = &dp; ds.max_num_bridges = 7;
     mock_publish_upper(&port, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) == 1);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) == 1);
     assert(side.physical == 1 && side.leaf == 102 &&
            side.outer == 0x88a80c00U && side.inner == 0x81000023U);
     assert(port.refs == 0 && upper.refs == 0 && ppp.refs == 0);
     upper.vid = 4094; port.vlans[4094] = true; dsa_nss_nodes[2].vid = 4094;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) == 1 &&
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) == 1 &&
            side.leaf == 102 && side.inner == 0x81000ffeU);
     upper.vid = 35; dsa_nss_nodes[2].vid = 35;
     mock_unpublish_upper(&port, &upper);
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* stale firmware leaf */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* stale firmware leaf */
     mock_publish_upper(&port, &upper);
     port.features = 0;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* customer filter disabled */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* customer filter disabled */
     port.features = 1; dsa_nss_nodes[2].ready = false;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* no ready leaf */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* no ready leaf */
     dsa_nss_nodes[2].ready = true; dsa_nss_nodes[2].phys_if = 2;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* other conduit */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* other conduit */
     dsa_nss_nodes[2].phys_if = 1; upper.proto = 0x88a8;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* customer S-tag */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* customer S-tag */
     upper.proto = 0x8100; upper.vid = 3072; port.vlans[3072] = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* private transport VID */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* private transport VID */
     upper.vid = 35; upper.master = &bridge;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* mastered upper */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* mastered upper */
     upper.master = NULL; ppp_ii.ae = 149;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* stale PPP session */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* stale PPP session */
     ppp_ii.ae = 150; ppp.phys = -1;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* unregistered PPP */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* unregistered PPP */
     ppp.phys = 150; dsa_nss_reconfiguring = true;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) == -EAGAIN);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) == -EAGAIN);
     dsa_nss_reconfiguring = false;
     struct net_device stacked = {.index = 4, .is_vlan = true,
                                  .real = &upper, .vid = 36, .proto = 0x8100};
     struct ecm_db_iface_instance stacked_ii = {.index = 4, .type = ECM_DB_IFACE_TYPE_VLAN};
     devices[4] = &stacked;
     ifaces[4] = &port_ii; ifaces[5] = &upper_ii; ifaces[6] = &stacked_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 4, &side) < 0); /* stacked customer VLANs */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 4, &side, NULL) < 0); /* stacked customer VLANs */
     assert(port.refs == 0 && upper.refs == 0 && stacked.refs == 0 && ppp.refs == 0);
     ifaces[4] = NULL; ifaces[5] = &port_ii;
     ifaces[6] = &bridge_ii;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side) < 0); /* stale/unrelated bridge */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 5, &side, NULL) < 0); /* stale/unrelated bridge */
     ifaces[5] = NULL; ifaces[6] = &port_ii;
     dp.bridge = &bridge; port.master = &bridge;
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0); /* bridged PPP */
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0); /* bridged PPP */
     dp.bridge = NULL; /* A bond/non-DSA master cannot be a PPP underlay. */
-    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side) < 0);
+    assert(ecm_nss_qinq_side_get(&ci, ifaces, 6, &side, NULL) < 0);
     port.master = NULL;
     assert(port.refs == 0 && upper.refs == 0 && ppp.refs == 0 && bridge.refs == 0);
     puts("PASS: QCA native/customer-VLAN PPPoE selects exact live leaves and rejects stale VLAN/session, wrong-conduit, S-tag, private-VID, bridge/master and nested paths");
@@ -814,48 +840,86 @@ static void test_bridge_pair(void) {
     clear_nodes(); node(0,1,3073,0,100,-1); node(1,1,3073,3089,101,100);
     for (int proto=0; proto<2; proto++) {
         ops.proto=proto ? DSA_TAG_PROTO_YT921X_QINQ : DSA_TAG_PROTO_QCA_QINQ;
-        assert(ecm_nss_qinq_side_get(&ci,to,6,&side)==1 && side.leaf==101);
-        assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==0);
+        assert(ecm_nss_qinq_side_get(&ci,to,6,&side, NULL)==1 && side.leaf==101);
+        assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==0);
     }
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,true)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,true,NULL,0)==-EOPNOTSUPP);
     mock_fdb_from=&port; mock_fdb_to=&wifi;
-    assert(ecm_nss_qinq_bridge_validate(&ci,to,6,from,6,false)==0);
+    assert(ecm_nss_qinq_bridge_validate(&ci,to,6,from,6,false,NULL,0)==0);
     mock_fdb_from=&wifi; mock_fdb_to=NULL;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     mock_fdb_to=&wifi;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     mock_fdb_to=&port; port.stp_state=2;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     port.stp_state=3; wifi.stp_state=2;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     wifi.stp_state=3; port.carrier=false;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     port.carrier=true; wifi.running=false;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     wifi.running=true;
     for (unsigned long flag=1; flag<=BR_VLAN_TUNNEL; flag<<=1) {
         port.bridge_flags=flag;
-        assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+        assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     }
     port.bridge_flags=0; wifi.bridge_flags=BR_ISOLATED;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wifi.bridge_flags=0; bridge.vlan_enabled=true;
-    assert(ecm_nss_qinq_side_get(&ci,to,6,&side)==-EOPNOTSUPP);
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_side_get(&ci,to,6,&side, NULL)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
+    bridge.proto = ETH_P_8021Q;
+    wifi.pvid = wifi.untagged = 35;
+    port.vlans[20] = port.vlans[35] = wifi.vlans[35] = true;
+    mock_fdb_vid[0] = mock_fdb_vid[1] = 35;
+    node(2,1,3073,35,102,100);
+    struct sk_buff packet = {.dev=&wifi, .skb_iif=port.index};
+    memcpy(packet.eth.h_source, ci.mac[1], 6);
+    memcpy(packet.eth.h_dest, ci.mac[0], 6);
+    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)==1 && side.leaf==102);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==0);
+    packet.dev=&port; packet.skb_iif=wifi.index; packet.tagged=true;
+    memcpy(packet.eth.h_source, ci.mac[0], 6);
+    memcpy(packet.eth.h_dest, ci.mac[1], 6);
+    packet.tag=35; packet.vlan_proto=htons(ETH_P_8021Q);
+    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)==1 && side.inner==0x81000023U);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==0);
+    packet.eth.h_source[5]=7;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==-EAGAIN);
+    packet.eth.h_source[5]=1; packet.vlan_proto=htons(ETH_P_8021AD);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    packet.vlan_proto=htons(ETH_P_8021Q); wifi.vlans[35]=false;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    wifi.vlans[35]=true;
+    mock_fdb_vid[1]=20;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==-EAGAIN);
+    mock_fdb_vid[1]=35; packet.tag=20;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    packet.tag=35; port.untagged=35;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    port.untagged=0; wifi.vlans[20]=true;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    wifi.vlans[20]=false; port.vlan_blocked=true;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    port.vlan_blocked=false; bridge.mst=true;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    bridge.mst=false; packet.skb_iif=port.index;
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
+    puts("PASS: VLAN-aware Wi-Fi access and QinQ trunk in both packet directions; wrong VID, FDB, ingress, policy and ambiguous access rejected");
     bridge.vlan_enabled=false; wifi.master=NULL;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wifi.master=&other_bridge;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wifi.master=&bridge; wifi.ieee80211_ptr=NULL;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wifi.ieee80211_ptr=&wifi; wi.type=ECM_DB_IFACE_TYPE_VLAN;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wi.type=ECM_DB_IFACE_TYPE_ETHERNET;
-    assert(ecm_nss_qinq_bridge_validate(&ci,to,6,to,6,false)==-EOPNOTSUPP);
+    assert(ecm_nss_qinq_bridge_validate(&ci,to,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     ci.mac[0][0]=1;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==-EAGAIN);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EAGAIN);
     ci.routed=true;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false)==0);
+    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==0);
     assert(!wifi.refs && !port.refs && !bridge.refs && !other_bridge.refs);
     puts("PASS: known-unicast Wi-Fi/QinQ bridge pair, both directions; FDB moves/misses, blocked/down ports, restricted flags, VLAN/tunnel/other-bridge/hairpin paths decline without leaking references");
 }
@@ -868,7 +932,8 @@ header_functions = '\n\n'.join(function(name, header) for name in (
     'dsa_qca_qinq_bridge_vid_valid'))
 ecm_functions = header_functions + '\n\n' + '\n\n'.join(function(name, ecm) for name in (
     'ecm_nss_qinq_is_port', 'ecm_nss_qinq_is_upper',
-    'ecm_nss_qinq_bridge_port_get', 'ecm_nss_qinq_bridge_validate',
+    'ecm_nss_qinq_bridge_port_get', 'ecm_nss_qinq_bridge_mac_matches',
+    'ecm_nss_qinq_bridge_validate',
     'ecm_nss_qinq_side_get'))
 with tempfile.TemporaryDirectory(prefix='qosmio-ecm-') as directory:
     path = Path(directory)
@@ -1074,6 +1139,7 @@ struct notifier_block { int unused; };
 #define NETDEV_CHANGEUPPER 6
 #define NETDEV_CHANGEADDR 7
 #define NETDEV_CHANGEMTU 8
+#define NETDEV_CHANGEINFODATA 9
 #define SWITCHDEV_PORT_OBJ_ADD 101
 #define SWITCHDEV_PORT_OBJ_DEL 102
 #define SWITCHDEV_PORT_ATTR_SET 103
@@ -1082,6 +1148,10 @@ struct notifier_block { int unused; };
 #define SWITCHDEV_ATTR_ID_PORT_STP_STATE 2
 #define SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS 3
 #define SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS 4
+#define SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL 5
+#define SWITCHDEV_ATTR_ID_BRIDGE_MST 6
+#define SWITCHDEV_ATTR_ID_VLAN_MSTI 7
+#define SWITCHDEV_ATTR_ID_PORT_MST_STATE 8
 #define fallthrough __attribute__((fallthrough))
 struct netdev_notifier_changeupper_info { struct net_device *dev; struct net_device *upper_dev; };
 struct switchdev_attr { int id; };
@@ -1172,17 +1242,27 @@ int main(void) {
     reset_notifier();
     notify(&nb, NETDEV_DOWN, &wifi);
     assert(mock_schedule_count == 1 && mock_defunct_count == 1);
+    reset_notifier();
+    notify(&nb, NETDEV_CHANGEINFODATA, &wifi);
+    assert(mock_schedule_count == 1 && mock_defunct_count == 1);
     wifi.master=NULL;
     struct netdev_notifier_changeupper_info unlink = {.dev=&wifi, .upper_dev=&bridge};
     reset_notifier();
     dsa_nss_netdev_event(&nb, NETDEV_CHANGEUPPER, &unlink);
     assert(mock_schedule_count == 1 && mock_defunct_count == 1);
     wifi.master=&bridge;
-    for (int id=1; id<=4; id++) {
+    for (int id=1; id<=8; id++) {
         struct switchdev_attr attr = {.id=id};
         struct switchdev_notifier_port_attr_info info = {.dev=&wifi,.attr=&attr};
         reset_notifier();
         dsa_nss_switchdev_event(&nb,SWITCHDEV_PORT_ATTR_SET,&info);
+        assert(mock_schedule_count == 1 && mock_defunct_count == 1);
+    }
+    struct switchdev_obj vlan = {.id=SWITCHDEV_OBJ_ID_PORT_VLAN};
+    struct switchdev_notifier_port_obj_info obj_info = {.dev=&wifi,.obj=&vlan};
+    for (int event=SWITCHDEV_PORT_OBJ_ADD; event<=SWITCHDEV_PORT_OBJ_DEL; event++) {
+        reset_notifier();
+        dsa_nss_switchdev_event(&nb,event,&obj_info);
         assert(mock_schedule_count == 1 && mock_defunct_count == 1);
     }
     puts("PASS: Wi-Fi bridge-port down/unlink and VLAN/state/policy attribute events block new lookups and retire existing rules");

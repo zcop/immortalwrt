@@ -1,0 +1,293 @@
+--- a/frontends/nss/ecm_nss_common.h
++++ b/frontends/nss/ecm_nss_common.h
+@@ -69,7 +69,8 @@
+ };
+ int ecm_nss_qinq_bridge_validate(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *from_ifaces[], int from_first,
+-	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool tagged);
++	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool encap,
++	struct sk_buff *skb, u16 vid);
+ bool ecm_nss_qinq_is_port(struct net_device *dev);
+ bool ecm_nss_qinq_is_upper(struct net_device *dev);
+ #ifdef ECM_MULTICAST_ENABLE
+@@ -77,7 +78,7 @@
+ #endif
+ int ecm_nss_qinq_side_get(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *ifaces[], int first,
+-	struct ecm_nss_qinq_side *side);
++	struct ecm_nss_qinq_side *side, struct sk_buff *skb);
+ 
+ /*
+  * ecm_nss_common_get_interface_number_by_dev()
+--- a/frontends/nss/ecm_nss_common.c
++++ b/frontends/nss/ecm_nss_common.c
+@@ -121,26 +121,45 @@
+ 	return NULL;
+ }
+ 
++static bool ecm_nss_qinq_bridge_mac_matches(struct net_device *br,
++	struct net_device *port, unsigned char *mac, u16 vid, bool access)
++{
++	struct net_device *found;
++	bool matches;
++
++	if (!is_valid_ether_addr(mac))
++		return false;
++	if (vid)
++		return br_vlan_port_fdb_matches_rcu(port, mac, vid, access);
++	found = br_port_dev_get(br, mac, NULL, 0);
++	if (!found)
++		return false;
++	matches = found == port;
++	dev_put(found);
++	return matches;
++}
++
+ /*
+- * First L2 slice: one Wi-Fi port and one QinQ port in the same unaware
+- * bridge. Keep customer VLANs, hairpin and same-switch forwarding on their
+- * existing paths. FDB misses/changes are retryable, never a guessed port.
++ * Bridge one Wi-Fi port and one QinQ port. For a filtering bridge, match
++ * the packet direction, access PVID, trunk membership and both FDB entries. FDB misses/changes are retryable, never a guessed port.
+  */
+ int ecm_nss_qinq_bridge_validate(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *from_ifaces[], int from_first,
+-	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool tagged)
+-{
+-	struct net_device *from, *to, *br, *found;
++	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool encap,
++	struct sk_buff *skb, u16 vid)
++{
++	struct net_device *from, *to, *br;
++	const struct ethhdr *eth = NULL;
+ 	unsigned char mac[ETH_ALEN];
+ 	unsigned long restricted = BR_ISOLATED | BR_PORT_LOCKED | BR_PORT_MAB |
+ 		BR_PROXYARP | BR_PROXYARP_WIFI | BR_NEIGH_SUPPRESS |
+ 		BR_NEIGH_VLAN_SUPPRESS | BR_VLAN_TUNNEL;
+-	bool from_qinq, to_qinq;
++	bool from_qinq, to_qinq, aware;
+ 	int ret = -EOPNOTSUPP;
+ 
+ 	if (ecm_db_connection_is_routed_get(ci))
+ 		return 0;
+-	if (tagged)
++	if (encap)
+ 		return -EOPNOTSUPP;
+ #if !defined(ECM_DB_XREF_ENABLE) || !defined(ECM_BAND_STEERING_ENABLE)
+ 	/* Existing ECM FDB move/delete invalidation is mandatory for L2. */
+@@ -153,13 +172,43 @@
+ 		goto out;
+ 	br = netdev_master_upper_dev_get_rcu(from);
+ 	if (!br || !netif_is_bridge_master(br) ||
+-	    br != netdev_master_upper_dev_get_rcu(to) || br_vlan_enabled(br))
++	    br != netdev_master_upper_dev_get_rcu(to))
+ 		goto out;
+ 	from_qinq = ecm_nss_qinq_is_port(from);
+ 	to_qinq = ecm_nss_qinq_is_port(to);
+ 	if (from_qinq == to_qinq ||
+ 	    !(from_qinq ? to : from)->ieee80211_ptr)
+ 		goto out;
++	aware = br_vlan_enabled(br);
++	if (aware) {
++		struct net_device *wired = from_qinq ? from : to;
++		struct net_device *wifi = from_qinq ? to : from;
++		struct bridge_vlan_info info;
++		u16 proto, pvid;
++
++		if (!skb || !vid || br_mst_enabled(br) ||
++		    br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
++		    br_vlan_get_pvid_rcu(wifi, &pvid) || pvid != vid ||
++		    br_vlan_get_info_rcu(wifi, vid, &info) ||
++		    !(info.flags & BRIDGE_VLAN_INFO_UNTAGGED) ||
++		    br_vlan_get_info_rcu(wired, vid, &info) ||
++		    (info.flags & (BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED)))
++			goto out;
++		if (skb->dev == wired && skb->skb_iif == wifi->ifindex) {
++			if (!skb_vlan_tag_present(skb) ||
++			    skb->vlan_proto != htons(ETH_P_8021Q) ||
++			    skb_vlan_tag_get(skb) != vid)
++				goto out;
++		} else if (skb->dev != wifi || skb->skb_iif != wired->ifindex ||
++			   skb_vlan_tag_present(skb)) {
++			goto out;
++		}
++		if (!skb_mac_header_was_set(skb))
++			goto out;
++		eth = eth_hdr(skb);
++	} else if (skb && skb_vlan_tag_present(skb)) {
++		goto out;
++	}
+ 	if (br_port_flag_is_set(from, restricted) ||
+ 	    br_port_flag_is_set(to, restricted))
+ 		goto out;
+@@ -170,26 +219,17 @@
+ 	    br_port_get_stp_state_rcu(to) != BR_STATE_FORWARDING)
+ 		goto out;
+ 	ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_FROM, mac);
+-	if (!is_valid_ether_addr(mac))
+-		goto out;
+-	found = br_port_dev_get(br, mac, NULL, 0);
+-	if (found) {
+-		bool matches = found == from;
+-
+-		dev_put(found);
+-		if (!matches)
+-			goto out;
+-	} else {
+-		goto out;
+-	}
++	if (eth && !ether_addr_equal(mac, skb->skb_iif == from->ifindex ?
++				    eth->h_source : eth->h_dest))
++		goto out;
++	if (!ecm_nss_qinq_bridge_mac_matches(br, from, mac, aware ? vid : 0, !from_qinq))
++		goto out;
+ 	ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_TO_NAT, mac);
+-	if (!is_valid_ether_addr(mac))
+-		goto out;
+-	found = br_port_dev_get(br, mac, NULL, 0);
+-	if (found) {
+-		ret = found == to ? 0 : -EAGAIN;
+-		dev_put(found);
+-	}
++	if (eth && !ether_addr_equal(mac, skb->skb_iif == from->ifindex ?
++				    eth->h_dest : eth->h_source))
++		goto out;
++	if (ecm_nss_qinq_bridge_mac_matches(br, to, mac, aware ? vid : 0, !to_qinq))
++		ret = 0;
+ out:
+ 	if (from)
+ 		dev_put(from);
+@@ -201,7 +241,7 @@
+ 
+ int ecm_nss_qinq_side_get(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *ifaces[], int first,
+-	struct ecm_nss_qinq_side *side)
++	struct ecm_nss_qinq_side *side, struct sk_buff *skb)
+ {
+ 	struct net_device *port = NULL, *direct = NULL, *dev, *br, *conduit;
+ 	struct bridge_vlan_info vinfo;
+@@ -307,10 +347,27 @@
+ 	svid = dsa_tag_8021q_standalone_vid(dp);
+ 	br = dsa_port_bridge_dev_get(dp);
+ 	if (!ecm_db_connection_is_routed_get(ci) &&
+-	    (!br || br_vlan_enabled(br) || direct ||
++	    (!br || direct ||
+ 	     netdev_master_upper_dev_get_rcu(port) != br)) {
+ 		ret = -EOPNOTSUPP;
+ 		goto unlock;
++	}
++	if (!ecm_db_connection_is_routed_get(ci) && br_vlan_enabled(br)) {
++		/* The pair validator checks the Wi-Fi access PVID against this
++		 * candidate again and qualifies both live ports and the packet.
++		 */
++		if (skb && skb->dev == port && skb_vlan_tag_present(skb) &&
++		    skb->vlan_proto == htons(ETH_P_8021Q))
++			cvid = skb_vlan_tag_get(skb);
++		else if (skb && skb->dev && skb->dev->ieee80211_ptr &&
++			 netdev_master_upper_dev_get_rcu(skb->dev) == br)
++			br_vlan_get_pvid_rcu(skb->dev, &cvid);
++		if (!cvid || cvid >= VLAN_VID_MASK ||
++		    (dp->ds->dst->tag_ops->proto == DSA_TAG_PROTO_YT921X_QINQ &&
++		     !dsa_yt921x_qinq_customer_vid_valid(dp->ds, cvid))) {
++			ret = -EOPNOTSUPP;
++			goto unlock;
++		}
+ 	}
+ 	/* QCA8337 admits native/aware bridge routing and a standalone
+ 	 * customer VLAN, optionally terminating in one live PPPoE session.
+@@ -500,12 +557,13 @@
+ #else
+ int ecm_nss_qinq_bridge_validate(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *from_ifaces[], int from_first,
+-	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool tagged) { return 0; }
++	struct ecm_db_iface_instance *to_ifaces[], int to_first, bool encap,
++	struct sk_buff *skb, u16 vid) { return 0; }
+ bool ecm_nss_qinq_is_port(struct net_device *dev) { return false; }
+ bool ecm_nss_qinq_is_upper(struct net_device *dev) { return false; }
+ int ecm_nss_qinq_side_get(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *ifaces[], int first,
+-	struct ecm_nss_qinq_side *side) { return 0; }
++	struct ecm_nss_qinq_side *side, struct sk_buff *skb) { return 0; }
+ #endif
+ 
+ #ifdef ECM_IPV6_ENABLE
+--- a/frontends/nss/ecm_nss_ported_ipv4.c
++++ b/frontends/nss/ecm_nss_ported_ipv4.c
+@@ -447,9 +447,9 @@
+ 	from_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(from_nss_iface);
+ 	to_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(to_nss_iface);
+ 	qinq_from_status = ecm_nss_qinq_side_get(feci->ci, from_ifaces,
+-		from_ifaces_first, &qinq_from);
++		from_ifaces_first, &qinq_from, skb);
+ 	qinq_to_status = ecm_nss_qinq_side_get(feci->ci, to_ifaces,
+-		to_ifaces_first, &qinq_to);
++		to_ifaces_first, &qinq_to, skb);
+ 	if (qinq_from_status > 0)
+ 		from_nss_iface_id = qinq_from.physical;
+ 	if (qinq_to_status > 0)
+@@ -457,7 +457,14 @@
+ 	if (qinq_from_status > 0 || qinq_to_status > 0) {
+ 		qinq_bridge_status = ecm_nss_qinq_bridge_validate(feci->ci,
+ 			from_ifaces, from_ifaces_first, to_ifaces, to_ifaces_first,
+-			is_l2_encap || skb_vlan_tag_present(skb));
++			is_l2_encap, skb,
++			(qinq_from_status > 0 ? qinq_from.inner : qinq_to.inner) & VLAN_VID_MASK);
++#ifdef ECM_CLASSIFIER_OVS_ENABLE
++		if (!ecm_db_connection_is_routed_get(feci->ci) &&
++		    (pr->process_actions & (ECM_CLASSIFIER_PROCESS_ACTION_OVS_VLAN_TAG |
++					    ECM_CLASSIFIER_PROCESS_ACTION_OVS_VLAN_QINQ_TAG)))
++			qinq_bridge_status = -EOPNOTSUPP;
++#endif
+ 		if (qinq_bridge_status < 0) {
+ 			if (qinq_from_status > 0)
+ 				qinq_from_status = qinq_bridge_status;
+@@ -1132,7 +1139,8 @@
+ 	}
+ #endif
+ 
+-	if (ecm_nss_ipv4_vlan_passthrough_enable && !ecm_db_connection_is_routed_get(feci->ci) &&
++	if (!qinq_from_status && !qinq_to_status &&
++	    ecm_nss_ipv4_vlan_passthrough_enable && !ecm_db_connection_is_routed_get(feci->ci) &&
+ 	   (nircm->vlan_primary_rule.ingress_vlan_tag == ECM_FRONT_END_VLAN_ID_NOT_CONFIGURED) &&
+ 	   (nircm->vlan_primary_rule.egress_vlan_tag == ECM_FRONT_END_VLAN_ID_NOT_CONFIGURED)) {
+ 		int vlan_present = 0;
+--- a/frontends/nss/ecm_nss_ported_ipv6.c
++++ b/frontends/nss/ecm_nss_ported_ipv6.c
+@@ -452,9 +452,9 @@
+ 	from_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(from_nss_iface);
+ 	to_nss_iface_id = ecm_db_iface_ae_interface_identifier_get(to_nss_iface);
+ 	qinq_from_status = ecm_nss_qinq_side_get(feci->ci, from_ifaces,
+-		from_ifaces_first, &qinq_from);
++		from_ifaces_first, &qinq_from, skb);
+ 	qinq_to_status = ecm_nss_qinq_side_get(feci->ci, to_ifaces,
+-		to_ifaces_first, &qinq_to);
++		to_ifaces_first, &qinq_to, skb);
+ 	if (qinq_from_status > 0)
+ 		from_nss_iface_id = qinq_from.physical;
+ 	if (qinq_to_status > 0)
+@@ -462,7 +462,14 @@
+ 	if (qinq_from_status > 0 || qinq_to_status > 0) {
+ 		qinq_bridge_status = ecm_nss_qinq_bridge_validate(feci->ci,
+ 			from_ifaces, from_ifaces_first, to_ifaces, to_ifaces_first,
+-			is_l2_encap || skb_vlan_tag_present(skb));
++			is_l2_encap, skb,
++			(qinq_from_status > 0 ? qinq_from.inner : qinq_to.inner) & VLAN_VID_MASK);
++#ifdef ECM_CLASSIFIER_OVS_ENABLE
++		if (!ecm_db_connection_is_routed_get(feci->ci) &&
++		    (pr->process_actions & (ECM_CLASSIFIER_PROCESS_ACTION_OVS_VLAN_TAG |
++					    ECM_CLASSIFIER_PROCESS_ACTION_OVS_VLAN_QINQ_TAG)))
++			qinq_bridge_status = -EOPNOTSUPP;
++#endif
+ 		if (qinq_bridge_status < 0) {
+ 			if (qinq_from_status > 0)
+ 				qinq_from_status = qinq_bridge_status;
+@@ -1094,7 +1101,8 @@
+ 	}
+ #endif
+ 
+-	if (ecm_nss_ipv6_vlan_passthrough_enable && !ecm_db_connection_is_routed_get(feci->ci) &&
++	if (!qinq_from_status && !qinq_to_status &&
++	    ecm_nss_ipv6_vlan_passthrough_enable && !ecm_db_connection_is_routed_get(feci->ci) &&
+ 	   (nircm->vlan_primary_rule.ingress_vlan_tag == ECM_FRONT_END_VLAN_ID_NOT_CONFIGURED) &&
+ 	   (nircm->vlan_primary_rule.egress_vlan_tag == ECM_FRONT_END_VLAN_ID_NOT_CONFIGURED)) {
+ 		int vlan_present = 0;

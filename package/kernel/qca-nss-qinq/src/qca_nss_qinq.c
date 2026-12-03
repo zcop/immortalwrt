@@ -880,6 +880,7 @@ static int dsa_nss_netdev_event(struct notifier_block *nb, unsigned long event,
 	case NETDEV_CHANGE:
 	case NETDEV_CHANGEUPPER:
 	case NETDEV_CHANGEADDR:
+	case NETDEV_CHANGEINFODATA:
 	case NETDEV_CHANGEMTU:
 		dsa_nss_schedule();
 		if (bridge_port)
@@ -921,6 +922,10 @@ static int dsa_nss_switchdev_event(struct notifier_block *nb,
 		const struct switchdev_notifier_port_attr_info *info = ptr;
 
 		if (info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING &&
+		    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL &&
+		    info->attr->id != SWITCHDEV_ATTR_ID_BRIDGE_MST &&
+		    info->attr->id != SWITCHDEV_ATTR_ID_VLAN_MSTI &&
+		    info->attr->id != SWITCHDEV_ATTR_ID_PORT_MST_STATE &&
 		    info->attr->id != SWITCHDEV_ATTR_ID_PORT_STP_STATE &&
 		    info->attr->id != SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS &&
 		    info->attr->id != SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS)
