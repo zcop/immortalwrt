@@ -86,10 +86,10 @@ index 290e47b..f1e6fc1 100644
  /**
   * enum ieee80211_key_flags - key flags
   *
-@@ -3073,6 +3100,7 @@ struct ieee80211_txq {
-  *	replace one of them, the start of a link, and a channel switch or a
-  *	colour change on the channel of a link of the AP MLD, until the driver
-  *	reports the expiry with ieee80211_links_removed().
+@@ -3173,6 +3200,7 @@ struct ieee80211_txq {
+  *	mac80211 sets the beacons of a channel switch or a colour change
+  *	without this hold, so it also refuses a channel switch or a colour
+  *	change whose beacons announce a new removal.
 + * @IEEE80211_HW_SUPPORTS_NSS_OFFLOAD: Hardware/driver supports NSS offload
   *
   * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
@@ -276,9 +276,9 @@ index f9324fc..1338948 100644
  {
  	sdata->vif.bss_conf.use_cts_prot = false;
 @@ -886,12 +897,6 @@ struct ieee80211_hw *ieee80211_alloc_hw_nm(size_t priv_data_len,
- 			   NL80211_FEATURE_USERSPACE_MPM |
  			   NL80211_FEATURE_FULL_AP_CLIENT_STATE;
  	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_FILS_STA);
+ 	wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_EPCS_STA_RESP);
 -	wiphy_ext_feature_set(wiphy,
 -			      NL80211_EXT_FEATURE_CONTROL_PORT_OVER_NL80211);
 -	wiphy_ext_feature_set(wiphy,

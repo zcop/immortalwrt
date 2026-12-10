@@ -303,11 +303,11 @@ index c4be9b0..f2d27cb 100644
  		}
  	}
  
--	skb_set_queue_mapping(skb, ieee80211_select_queue(sdata, sta, skb,
--							   &ctrl_flags));
+-	skb_set_queue_mapping(skb,
+-			      ieee80211_select_queue(sdata, sta, skb, NULL));
 +	if (unlikely(!ieee80211_hw_check(&local->hw, HAS_TX_QUEUE)))
-+		skb_set_queue_mapping(skb, ieee80211_select_queue(sdata, sta, skb,
-+								   &ctrl_flags));
++		skb_set_queue_mapping(skb,
++				      ieee80211_select_queue(sdata, sta, skb, NULL));
  	ieee80211_aggr_check(sdata, sta, skb);
  
  	if (sta) {

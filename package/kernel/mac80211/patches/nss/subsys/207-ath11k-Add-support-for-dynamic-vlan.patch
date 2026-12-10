@@ -57,7 +57,7 @@ index 2fbae59..84b0cf2 100644
 +		}
 +	}
 +
- 	skb_set_queue_mapping(skb, ieee80211_select_queue(sdata, sta, skb,
- 							   &ctrl_flags));
+ 	skb_set_queue_mapping(skb,
+ 			      ieee80211_select_queue(sdata, sta, skb, NULL));
  	ieee80211_aggr_check(sdata, sta, skb);
  
