@@ -1,0 +1,46 @@
+net: dsa: qca8k: requeue QinQ multicast after STP recovery
+
+A port pruned while leaving forwarding must be reconciled when it returns to
+forwarding. Schedule the existing multicast worker without inventing a group.
+
+--- a/drivers/net/dsa/qca/qca8k.h
++++ b/drivers/net/dsa/qca/qca8k.h
+@@ -551,6 +551,7 @@
+ void qca8k_qinq_ipv4_mc_sync(struct dsa_switch *ds, struct dsa_db db,
+ 			    __be32 group);
+ int qca8k_qinq_mc_prune_port(struct qca8k_priv *priv, int port);
++void qca8k_qinq_mc_queue(struct qca8k_priv *priv, __be32 group);
+ int qca8k_qinq_block_native(struct qca8k_priv *priv, int port);
+ int qca8k_qinq_vlan_add(struct dsa_switch *ds, int port, u16 vid, u16 flags);
+ int qca8k_qinq_vlan_del(struct dsa_switch *ds, int port, u16 vid);
+--- a/drivers/net/dsa/qca/qca8k-qinq.c
++++ b/drivers/net/dsa/qca/qca8k-qinq.c
+@@ -367,7 +367,7 @@
+ 	return ((u64)ntohl(group) << 32) | ((u32)cvid << 16) | (cpu << 8) | ports;
+ }
+ 
+-static void qca8k_qinq_mc_queue(struct qca8k_priv *priv, __be32 group);
++void qca8k_qinq_mc_queue(struct qca8k_priv *priv, __be32 group);
+ 
+ struct qca8k_qinq_mc_target {
+ 	struct dsa_port *cpu;
+@@ -551,7 +551,7 @@
+ 	qca8k_qinq_ipv4_mc_set(ds, 5, cvid, group, 0);
+ }
+ 
+-static void qca8k_qinq_mc_queue(struct qca8k_priv *priv, __be32 group)
++void qca8k_qinq_mc_queue(struct qca8k_priv *priv, __be32 group)
+ {
+ 	int i;
+ 
+--- a/drivers/net/dsa/qca/qca8k-common.c
++++ b/drivers/net/dsa/qca/qca8k-common.c
+@@ -642,6 +642,8 @@
+ 
+ 	if (priv->qinq && state != BR_STATE_FORWARDING)
+ 		qca8k_qinq_mc_prune_port(priv, port);
++	if (priv->qinq && state == BR_STATE_FORWARDING)
++		qca8k_qinq_mc_queue(priv, 0);
+ 	qca8k_rmw(priv, QCA8K_PORT_LOOKUP_CTRL(port),
+ 		  QCA8K_PORT_LOOKUP_STATE_MASK, stp_state);
+ 

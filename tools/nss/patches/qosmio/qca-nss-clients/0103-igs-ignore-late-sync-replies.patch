@@ -1,0 +1,46 @@
+nss_ifb: quarantine timed-out synchronous replies
+
+--- a/nss_qdisc/igs/nss_ifb.c
++++ b/nss_qdisc/igs/nss_ifb.c
+@@ -38,6 +38,7 @@
+ 	wait_queue_head_t wq;
+ 	enum nss_cmn_response response;
+ 	bool cond;
++	bool timed_out;
+ } msg_response;
+ 
+ /*
+@@ -176,6 +177,11 @@
+  */
+ static void nss_ifb_wake_up_cb(void *app_data, struct nss_if_msg *nim)
+ {
++	if (READ_ONCE(msg_response.timed_out)) {
++		/* A late reply belongs to the request that already timed out. */
++		WRITE_ONCE(msg_response.timed_out, false);
++		return;
++	}
+ 	msg_response.response = nim->cm.response;
+ 	smp_store_release(&msg_response.cond, 0);
+ 	wake_up(&msg_response.wq);
+@@ -286,6 +292,11 @@
+ 	}
+ 
+ 	down(&msg_response.sem);
++	if (READ_ONCE(msg_response.timed_out)) {
++		up(&msg_response.sem);
++		nss_igs_error("previous IFB config message timed out\n");
++		return -1;
++	}
+ 	WRITE_ONCE(msg_response.cond, 1);
+ 	ret = nss_if_tx_msg(nss_igs_get_context(), &nim);
+ 	if (ret != NSS_TX_SUCCESS) {
+@@ -297,6 +308,9 @@
+ 	if (!wait_event_timeout(msg_response.wq,
+ 			!smp_load_acquire(&msg_response.cond), NSS_IFB_MSG_TIMEOUT)) {
+ 		nss_igs_error("config for attach interface msg timeout\n");
++		/* Quarantine this request until its late reply is consumed. */
++		if (smp_load_acquire(&msg_response.cond))
++			WRITE_ONCE(msg_response.timed_out, true);
+ 		up(&msg_response.sem);
+ 		return -1;
+ 	} else if (msg_response.response != NSS_CMN_RESPONSE_ACK) {

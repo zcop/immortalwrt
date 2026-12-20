@@ -99,6 +99,7 @@ MODULE_PARM_DESC(port_id_tpid,
 
 struct dsa_nss_node {
 	bool ready;			/* Published only after firmware configuration ACK */
+	bool vlan_registered;		/* Host registration has been undone after teardown */
 	u16 svid;			/* outer port-ID VID, 0 = single-tag node */
 	u16 vid;			/* node VID, 0 = port root in port-ID mode */
 	int parent_if_num;		/* root node of a leaf, -1 otherwise */
@@ -158,10 +159,10 @@ static bool dsa_nss_is_root(const struct dsa_nss_node *n)
  * ===== firmware node create / destroy (dsa_nss_lock held) =====
  */
 
-static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
+static bool dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 {
 	if (n->if_num < 0)
-		return;
+		return false;
 
 	/* Stop new lookups before unregistering or returning the firmware slot. */
 	spin_lock_bh(&dsa_nss_table_lock);
@@ -174,11 +175,17 @@ static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 	else
 		pr_info("qca-nss-qinq: %s: drop vlan node if_num %d vid %u (%s)\n",
 			netdev_name(n->ndev), n->if_num, n->vid, why);
-	nss_unregister_vlan_if(n->if_num);
+	if (n->vlan_registered) {
+		nss_unregister_vlan_if(n->if_num);
+		n->vlan_registered = false;
+	}
 	if (nss_dynamic_interface_dealloc_node(n->if_num,
-			NSS_DYNAMIC_INTERFACE_TYPE_VLAN) != NSS_TX_SUCCESS)
+			NSS_DYNAMIC_INTERFACE_TYPE_VLAN) != NSS_TX_SUCCESS) {
 		pr_warn("qca-nss-qinq: %s: dealloc of if_num %d failed\n",
 			netdev_name(n->ndev), n->if_num);
+		/* Keep the handle and device reference for a later retry. */
+		return true;
+	}
 	dev_put(n->ndev);
 	n->ndev = NULL;
 	spin_lock_bh(&dsa_nss_table_lock);
@@ -186,6 +193,7 @@ static void dsa_nss_node_destroy(struct dsa_nss_node *n, const char *why)
 	n->parent_if_num = -1;
 	spin_unlock_bh(&dsa_nss_table_lock);
 	atomic_inc(&dsa_nss_destroys);
+	return false;
 }
 
 /*
@@ -214,20 +222,39 @@ static bool dsa_nss_node_owned_by(const struct dsa_nss_node *n,
 }
 
 /* Leaves first: the firmware unhooks a parent only after its children. */
-static void dsa_nss_destroy_nodes(struct net_device *dev, const char *why)
+static bool dsa_nss_destroy_nodes(struct net_device *dev, const char *why)
 {
+	bool again = false;
 	int i, pass;
 
 	for (pass = 0; pass < 2; pass++)
 		for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
 			struct dsa_nss_node *n = &dsa_nss_nodes[i];
+			int j;
+			bool child_pending = false;
 
 			if (n->if_num < 0 || dsa_nss_is_root(n) != pass)
 				continue;
 			if (!dsa_nss_node_owned_by(n, dev))
 				continue;
-			dsa_nss_node_destroy(n, why);
+			if (pass) {
+				for (j = 0; j < DSA_NSS_MAX_NODES; j++) {
+					struct dsa_nss_node *child = &dsa_nss_nodes[j];
+
+					if (child->if_num >= 0 && !dsa_nss_is_root(child) &&
+					    child->parent_if_num == n->if_num) {
+						child_pending = true;
+						break;
+					}
+				}
+				if (child_pending) {
+					again = true;
+					continue;
+				}
+			}
+			again |= dsa_nss_node_destroy(n, why);
 		}
+	return again;
 }
 
 /* -EAGAIN: no interface number right now, worth a retry; -EIO: hard fail */
@@ -274,6 +301,7 @@ static int dsa_nss_node_create(struct dsa_nss_node *n,
 	}
 	spin_lock_bh(&dsa_nss_table_lock);
 	n->if_num = if_num;
+	n->vlan_registered = true;
 	atomic_inc(&dsa_nss_creates);
 	spin_unlock_bh(&dsa_nss_table_lock);
 
@@ -722,7 +750,7 @@ static bool dsa_nss_node_matches(const struct dsa_nss_node *n,
 {
 	const struct dsa_nss_node *root;
 
-	if (n->if_num < 0 || n->svid != w->svid || n->vid != w->vid ||
+	if (!n->ready || n->if_num < 0 || n->svid != w->svid || n->vid != w->vid ||
 	    n->phys_if != w->phys_if || n->ndev != w->ndev ||
 	    n->mtu != w->ndev->mtu ||
 	    !ether_addr_equal(n->mac, w->ndev->dev_addr))
@@ -784,11 +812,12 @@ static bool dsa_nss_resync(unsigned int generation)
 			if (root && dsa_nss_root_wanted(root, want, nwant))
 				continue;
 		}
-		dsa_nss_node_destroy(n, "topology changed");
+		again |= dsa_nss_node_destroy(n, "topology changed");
 	}
 
 	for (i = 0; i < DSA_NSS_MAX_NODES; i++) {
 		struct dsa_nss_node *n = &dsa_nss_nodes[i];
+		bool child_pending = false;
 
 		if (n->if_num < 0 || !dsa_nss_is_root(n) ||
 		    dsa_nss_root_wanted(n, want, nwant))
@@ -797,10 +826,16 @@ static bool dsa_nss_resync(unsigned int generation)
 			struct dsa_nss_node *l = &dsa_nss_nodes[j];
 
 			if (l->if_num >= 0 && !dsa_nss_is_root(l) &&
-			    l->parent_if_num == n->if_num)
-				dsa_nss_node_destroy(l, "parent rebuilt");
+			    l->parent_if_num == n->if_num) {
+				again |= dsa_nss_node_destroy(l, "parent rebuilt");
+				child_pending |= l->if_num >= 0;
+			}
 		}
-		dsa_nss_node_destroy(n, "topology changed");
+		if (child_pending) {
+			again = true;
+			continue;
+		}
+		again |= dsa_nss_node_destroy(n, "topology changed");
 	}
 
 	/* build roots before their leaves */
@@ -944,6 +979,7 @@ static int dsa_nss_netdev_event(struct notifier_block *nb, unsigned long event,
 {
 	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
 	bool upper;
+	bool retry_destroy;
 	bool bridge_port = netif_is_bridge_port(dev);
 
 	/* After unlink, the Wi-Fi port no longer has a bridge master. The
@@ -969,8 +1005,14 @@ static int dsa_nss_netdev_event(struct notifier_block *nb, unsigned long event,
 		 */
 		dsa_nss_schedule();
 		mutex_lock(&dsa_nss_lock);
+		spin_lock_bh(&dsa_nss_table_lock);
+		dsa_nss_reconfiguring = true;
+		spin_unlock_bh(&dsa_nss_table_lock);
 		dsa_nss_defunct();
-		dsa_nss_destroy_nodes(dev, "device unregistered");
+		retry_destroy = dsa_nss_destroy_nodes(dev, "device unregistered");
+		spin_lock_bh(&dsa_nss_table_lock);
+		dsa_nss_reconfiguring = retry_destroy;
+		spin_unlock_bh(&dsa_nss_table_lock);
 		mutex_unlock(&dsa_nss_lock);
 		break;
 	case NETDEV_REGISTER:

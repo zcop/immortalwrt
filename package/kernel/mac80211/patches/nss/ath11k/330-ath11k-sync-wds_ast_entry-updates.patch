@@ -463,7 +463,10 @@ index 0ee53be..9753acd 100644
  	mutex_lock(&ab->tbl_mtx_lock);
  	spin_lock_bh(&ab->base_lock);
  
-@@ -757,17 +809,35 @@ static int __ath11k_peer_delete(struct ath11k *ar, u32 vdev_id, const u8 *addr)
+@@ -757,17 +809,38 @@ static int __ath11k_peer_delete(struct ath11k *ar, u32 vdev_id, const u8 *addr)
++#ifdef CPTCFG_ATH11K_NSS_SUPPORT
++		mutex_unlock(&ab->base_ast_lock);
++#endif
  		return -EINVAL;
  	}
  
