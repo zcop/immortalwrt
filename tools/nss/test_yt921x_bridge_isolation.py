@@ -22,6 +22,12 @@ static struct yt921x_priv *yt921x_to_priv(struct dsa_switch *d){return (struct y
 static struct device *yt921x_dev(struct yt921x_priv*p){return &p->dev;}
 static bool dsa_is_cpu_port(struct dsa_switch*d,int p){return !!(yt921x_to_priv(d)->cpu_ports_mask&BIT(p));}
 static void mutex_lock(int*p){assert(!*p);++*p;}static void mutex_unlock(int*p){assert(*p==1);--*p;}
+static int pruned;
+static void yt921x_qinq_mc_prune_port(struct yt921x_priv *p, int port)
+{
+ assert(p->reg_lock == 1 && port == 1 && !tag_leave && !calls);
+ pruned++;
+}
 static void dev_err(struct device*d,const char*f,...){(void)d;(void)f;}
 static int yt921x_reg_set_bits(struct yt921x_priv*p,u32 r,u32 mask){assert(p->reg_lock==1);int i=(r-0x180294)/4;assert(i>=0&&i<11);calls++;if(calls==fail_call)return -EIO;regs[i]|=mask;return 0;}
 static int yt921x_isolate(struct yt921x_priv *priv,int port);
@@ -40,7 +46,8 @@ int main(void){struct yt921x_priv p;struct dsa_bridge b={0};
  reset(&p);standalone_error=-EIO;yt921x_dsa_port_bridge_leave(&p.ds,1,b);assert(!calls&&!flood&&!mrouter&&fault==1&&!p.reg_lock);
  reset(&p);fail_call=2;yt921x_dsa_port_bridge_leave(&p.ds,1,b);assert(calls==2&&!flood&&!mrouter&&fault==1&&!p.reg_lock);
  reset(&p);yt921x_dsa_port_bridge_leave(&p.ds,8,b);assert(!calls&&!flood&&!tag_leave&&!p.reg_lock);
- puts("PASS bridge leave isolates all former peers, preserves CPU bits and stops on error");return 0;}
+ assert(pruned == 4);
+ puts("PASS bridge leave prunes multicast, isolates former peers and preserves CPU bits");return 0;}
 '''
 def main():
  p=argparse.ArgumentParser();p.add_argument('--source',type=Path);p.add_argument('--sanitize',default='');a=p.parse_args();root=Path(__file__).resolve().parents[2];d=root/'target/linux/generic/files/drivers/net/dsa';source=(a.source or d/'yt921x_l2.c').read_text();header=(d/'yt921x_enhanced.h').read_text()

@@ -36,7 +36,15 @@ transport = (DRIVER / 'yt921x_8021q.c').read_text().replace('#include "yt921x_in
 namespace = (ROOT / 'target/linux/generic/files/include/linux/dsa/yt921x_qinq.h').read_text()
 namespace = re.search(r'static inline bool.*?^}', namespace, re.M | re.S).group(0)
 acl = (DRIVER / 'yt921x_qinq_acl.c').read_text().replace('#include "yt921x_internal.h"', '')
+mc = (DRIVER / 'yt921x_qinq_mcast.c').read_text()
+mc_code = '\n'.join((
+    re.search(r'enum yt921x_acl_type \{.*?^};', ''.join(header), re.M | re.S).group(0),
+    mc[mc.index('#define YT921X_MC_BLOCK'):mc.index('static bool qinq_multicast;')],
+    mc[mc.index('struct yt921x_mc_rule {'):mc.index('static bool yt921x_mc_target(')],
+    mc[mc.index('void yt921x_qinq_mc_prune_port('):mc.index('void yt921x_qinq_mc_start(')],
+))
 preamble = r'''
+#include <arpa/inet.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -68,13 +76,14 @@ struct dsa_bridge { struct net_device *dev; unsigned int num; };
 struct dsa_switch;
 struct device;
 struct dsa_port { int index; struct dsa_switch *ds; struct net_device *user; struct bridge *bridge; struct dsa_port *cpu_dp; };
-struct dsa_switch { struct device *dev; struct dsa_port ports[11]; int num_ports; unsigned int max_num_bridges; };
+struct dsa_switch { struct device *dev; struct dsa_port ports[11]; int num_ports; unsigned int max_num_bridges; bool qinq_ipv4_mc_enabled; };
 struct switchdev_obj_port_vlan {
  struct { struct net_device *orig_dev; } obj;
  u16 vid, flags;
 };
 struct yt921x_priv {
  struct dsa_switch ds;
+ struct yt921x_qinq_mc *qinq_mc;
  int reg_lock, primary_cpu_port, secondary_cpu_port;
  u16 cpu_ports_mask, dt_secondary_conduit_user_mask;
  bool dt_secondary_conduit_user_mask_valid, qinq, tag_8021q;
@@ -87,7 +96,18 @@ struct yt921x_priv {
  struct { bool mrouter, isolated, hairpin; } ports[11];
 };
 #define YT921X_VLAN_FID_MODE_SVL 1
-#define YT921X_ACL_TYPE_VLAN 4
+typedef u32 __be32;
+typedef int spinlock_t;
+struct notifier_block { int unused; };
+struct delayed_work { int unused; };
+#define lockdep_assert_held(p) ((void)0)
+#define spin_lock_bh(p) assert(!(*(p))++)
+#define spin_unlock_bh(p) assert((*(p))-- == 1)
+#define WRITE_ONCE(x,v) ((x) = (v))
+#define ETH_P_IP 0x0800
+#define U32_MAX UINT32_MAX
+static __be32 withdrawn;
+#define br_qinq_mc_notify(event,group) (withdrawn = (group))
 #define dsa_to_port(ds,p) (&(ds)->ports[p])
 #define dsa_is_user_port(ds,p) ((p) >= 0 && (p) < 4)
 #define dsa_is_cpu_port(ds,p) ((p) == 4 || (p) == 8)
@@ -233,6 +253,32 @@ static void svid_setup(void) {
  registers[YT921X_PORTn_VLAN_CTRL1(2)/4]=YT921X_PORT_VLAN_CTRL1_SVLAN_DROP_TAGGED|YT921X_PORT_VLAN_CTRL1_SVLAN_DROP_UNTAGGED;
 }
 int main(void) {
+ {
+  struct yt921x_qinq_mc backend = { .priv = &priv };
+  struct yt921x_mc_rule rules[] = {
+   { htonl(0xef000001), 12, 3088, BIT(0) | BIT(1) },
+   { htonl(0xef800001), 12, 3088, BIT(2) },
+  };
+  reset();
+  priv.qinq_mc = &backend;
+  priv.ds.qinq_ipv4_mc_enabled = true;
+  yt921x_mc_commit(&backend, rules);
+  assert(priv.ds.qinq_ipv4_mc_enabled && !withdrawn);
+  assert(registers[YT921X_ACLn_ENTRY(46)/4] == 0x777111);
+  assert(!registers[YT921X_ACLn_ENTRY(47)/4]);
+  assert(registers[YT921X_ACLn_KEYm(46,2)/4] == 0xef000001);
+  assert(registers[YT921X_ACLn_KEYm(46,5)/4] == 0xef800001);
+  memcpy(backend.ready, backend.rules, sizeof(backend.ready));
+  yt921x_qinq_mc_prune_port(&priv, 1);
+  assert(withdrawn == rules[0].group && !backend.ready[0].group);
+  assert(backend.ready[1].group == rules[1].group);
+  assert(registers[YT921X_ACLn_ENTRY(46)/4] == 0x777000);
+  fail_read = reads + 1;
+  yt921x_mc_commit(&backend, rules);
+  assert(!priv.ds.qinq_ipv4_mc_enabled && !backend.ready[1].group);
+  assert(withdrawn == htonl(0xef800001) && !registers[YT921X_ACLn_ENTRY(46)/4]);
+  puts("PASS: multicast ACL separates aliased groups, prunes a port and disables on readback error");
+ }
  reset();
  assert(!yt921x_8021q_port_enter(&priv,8)); assert(!yt921x_8021q_port_enter(&priv,4));
  assert(registers[YT921X_EXT_CPU_PORT/4]==0);assert(registers[YT921X_TPID_EGRn(0)/4]==0x8100);
@@ -746,7 +792,7 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='yt921x-transport-') as temporary:
     directory=Path(temporary)
     source=directory/'transport.c'
-    source.write_text(preamble+'\n'+''.join(defines)+'\n'+namespace+'\n'+'\n'.join(functions)+'\n'+acl+'\n'+transport+'\n'+join_stubs+'\n'+join.group(0)+'\n'+fid_mode.group(0)+'\n'+tests)
+    source.write_text(preamble+'\n'+''.join(defines)+'\n'+mc_code+'\n'+namespace+'\n'+'\n'.join(functions)+'\n'+acl+'\n'+transport+'\n'+join_stubs+'\n'+join.group(0)+'\n'+fid_mode.group(0)+'\n'+tests)
     executable=directory/'transport-test'
     subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined',str(source),'-o',str(executable)],check=True)
     # LeakSanitizer cannot run under the traced execution sandbox. This
