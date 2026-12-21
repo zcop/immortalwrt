@@ -160,6 +160,7 @@ struct fake_event {
 static struct fake_event fake_events[MAX_EVENTS];
 static int fake_nevents;
 static int fake_failures;
+static int fake_dealloc_fail_if_num;
 
 static void fake_fail(const char *fmt, ...)
 {
@@ -203,6 +204,10 @@ int nss_dynamic_interface_dealloc_node(int if_num, int type)
 				  if_num, child->if_num, i);
 	}
 	fake_record(KIND_DEALLOC, if_num);
+	if (if_num == fake_dealloc_fail_if_num) {
+		fake_dealloc_fail_if_num = -1;
+		return -1;
+	}
 	return NSS_TX_SUCCESS;
 }
 
@@ -233,6 +238,7 @@ static void node_set(int slot, bool ready, u16 svid, u16 vid,
 
 	memset(n, 0, sizeof(*n));
 	n->ready = ready;
+	n->vlan_registered = true;
 	n->svid = svid;
 	n->vid = vid;
 	n->parent_if_num = parent_if_num;
@@ -257,6 +263,7 @@ static void fixtures_reset(void)
 	upper.refs = upper.puts = 0;
 	port_x.refs = port_x.puts = 0;
 	fake_nevents = 0;
+	fake_dealloc_fail_if_num = -1;
 	dsa_nss_destroys.v = 0;
 }
 
@@ -411,6 +418,29 @@ static void test_all_nodes(void)
 	printf("PASS: NULL destroys every node\n");
 }
 
+static void test_dealloc_retry(void)
+{
+	bool retry;
+
+	fixtures_load();
+	fake_dealloc_fail_if_num = 101;
+	retry = dsa_nss_destroy_nodes(&port_a, "dealloc retry");
+	if (!retry)
+		fake_fail("dealloc retry: failure did not request retry");
+	expect_alive("dealloc retry", 1, 101, &port_a, 100, false);
+	expect_alive("dealloc retry", 0, 100, &port_a, -1, true);
+	if (port_a.refs != 2 || port_a.puts != 1)
+		fake_fail("dealloc retry: port refs=%d puts=%d, expected 2/1",
+			  port_a.refs, port_a.puts);
+
+	retry = dsa_nss_destroy_nodes(&port_a, "dealloc retry second pass");
+	if (retry)
+		fake_fail("dealloc retry: second pass still requested retry");
+	expect_destroyed("dealloc retry", 1);
+	expect_dev("dealloc retry", &port_a, 0, 3);
+	printf("PASS: failed deallocation is retained for retry\n");
+}
+
 static void test_no_match(void)
 {
 	fixtures_load();
@@ -440,6 +470,7 @@ int main(void)
 	test_port_unregister();
 	test_upper_unregister();
 	test_all_nodes();
+	test_dealloc_retry();
 	test_no_match();
 	if (fake_failures) {
 		fprintf(stderr, "%d check(s) failed\n", fake_failures);
