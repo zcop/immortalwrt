@@ -141,7 +141,7 @@ remained NSS-accelerated.
 | NSS L2 bridge acceleration | Partial: one open 5 GHz AP client ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and paced WebRTC UDP confirmed in both directions on WAN and LAN3 conduits. WAN UDP payload and MAC-header checks span separate trials; LAN3 checks pass together. | Partial: 5 GHz AP ↔ native QinQ port in one VLAN-unaware bridge; IPv4/IPv6 TCP and UDP on WAN and LAN conduits confirmed in both directions |
 | L2 bridge policy compatibility | Confirmed on WAN and LAN3 conduits with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated. | Confirmed on LAN conduit with IPv4/IPv6 TCP and ICMP: isolation, VLAN/PVID restrictions, host fallback and native NSS recovery; UDP fallback unvalidated |
 | Active ECM rules when a native bridge port is disabled | Dedicated port-state transition with active rules remains unvalidated. | Disabling WAN or LAN2 in the tested Wi-Fi bridge retired active IPv4 and IPv6 rules. IPv6 peer probes stopped and recovered after restoring forwarding. |
-| Routed IPv4 IPTV via NSS | Experimental on `nss-experiment`. One stream over native WAN and one over WAN VLAN 35 each reached two wired receivers with the experimental YT921x backend. Leave, rejoin and final NSS rule withdrawal passed. Routed IPTV on `master` uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
+| Routed IPv4 IPTV via NSS | Experimental and opt-in on `master`. On `nss-experiment`, one stream over native WAN and one over WAN VLAN 35 each reached two wired receivers with the experimental YT921x backend. Leave, rejoin and final NSS rule withdrawal passed. The default profile uses Linux forwarding. | Partial. One wired receiver passed `igmpproxy` join, leave and rejoin under the default ECM policy. Automatic multi-port membership remains open. |
 | NSS WAN QoS | Confirmed simultaneous upload and download shaping for accelerated IPv4 TCP on native WAN, WAN VLAN35, and single-session PPPoE untagged or over VLAN35/4094. Native WAN loaded latency improved. | Confirmed simultaneous upload and download shaping for IPv4 TCP on native WAN, WAN VLAN 35, and single-session PPPoE over VLAN 35. Untagged PPPoE download also passed with NSS CoDel. |
 | DS-Lite (TUNIPIP6) | Opt-in. Native QinQ WAN, Ethernet LAN, bidirectional IPv4 UDP across an IPv6 AFTR underlay, inner and outer NSS counters, and software fallback confirmed. | Unvalidated |
 | TUN6RD / GRE / L2TPv2 / PPTP / VXLAN | Excluded by current hierarchy mapping; no device acceptance | Excluded by current hierarchy mapping; no device acceptance |
@@ -177,11 +177,11 @@ daemon. The downstream is one VLAN-unaware wired bridge with IGMPv2
 snooping and a local querier. Linux supplies the receiver set and the
 switch driver supplies the QinQ tags for one NSS output.
 
-The CR881x switch backend is in commit `09146266151` on
-`nss-experiment`. To reproduce the tagged test, combine that backend with
-the tagged ECM ingress patch and build with
-`CONFIG_DSA_YT921X_QINQ_MULTICAST=y`. Such builds pass `qinq_multicast=1` when the driver loads. This reserves ACL block 46 for
-up to two IPv4 groups and leaves the ordinary QinQ steering rules in block 47.
+On `master`, enable routed IPv4 multicast offload in the CR881x NSS profile with
+`CONFIG_DSA_YT921X_QINQ_MULTICAST=y`. The build includes the tagged ECM
+ingress patch and passes `qinq_multicast=1` when the driver loads.
+This reserves ACL block 46 for up to two IPv4 groups and leaves the ordinary
+QinQ steering rules in block 47.
 Each rule matches CPU8, private S-VID 4000, the native bridge C-VID and the
 full IPv4 group address. The driver verifies the destination bitmap and
 publishes the path only for the complete receiver set. Membership or policy
@@ -306,8 +306,8 @@ concurrent PPPoE sessions under shaping remain unvalidated.
 | Strict-priority / weighted contention | Acceptance incomplete | Unvalidated |
 
 The YT9215S has 48 ACL blocks of eight slots each. Native QinQ reserves block
-47 for its four steering rules, leaving 376 slots. On `nss-experiment`, the
-opt-in CR881x routed IPTV backend reserves a second block. A rule that needs
+47 for its four steering rules, leaving 376 slots. Enabling the CR881x
+routed IPTV backend reserves block 46 as well, leaving 368 slots. A rule that needs
 several slots must fit in one block. The allocator returns `ENOSPC` when it cannot
 fit the rule. Live full-table testing remains open. The QCA8337 uses a
 separate allocation for [CPU steering and customer VLAN rows](ax3000/qinq-bringup.md#switch-programming).
