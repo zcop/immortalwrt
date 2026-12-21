@@ -84,8 +84,9 @@ recovery, not lossless delivery.
 Strict-priority/weighted ETS contention acceptance still fails; software storm
 containment, bridged802.1X and general hardware egress flower remain limited.
 PCP queue selection, TBF, ingress ACL/policer and egress mirror/shaper evidence
-remain separate. Full external2.5G saturation, end-to-end9K and two-member LACP
-need suitable peers. Wi-Fi NSS is experimental:5GHz STA routed traffic is
+remain separate. External2.5G saturation is outside the CR881x external-port
+topology. End-to-end9K and two-member LACP are optional peer-dependent
+qualification items. Wi-Fi NSS is experimental:5GHz STA routed traffic is
 accelerated and the measured switch burst-loss deficit is removed with PAUSE.
 Internal2.4GHz STA routed IPv4 also has actual ECM/wifili evidence, but its
 current test fixture fails performance acceptance at roughly0.5–0.9Mbps TCP.

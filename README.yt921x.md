@@ -8,6 +8,12 @@ Scope:
   `tag_yt921x_8021q.c` and `tag_yt921x_qinq.c`, selected by profile/mode
 - Validation baseline: Xiaomi CR881x runtime in this workspace
 
+The CR881x board exposes four external YT9215S copper ports, `lan1` through
+`lan3` and `wan`, all using 1G internal PHYs. Its 2.5G link is the internal
+YT9215S port 8 to the IPQ5018 GMAC1 CPU trunk. It is not an external 2.5G user
+port. The CR881x board DTS enables no USB controller. Feature work and
+qualification below are limited to this board topology.
+
 The enhanced driver is built as `yt921x_driver.ko`, using
 `motorcomm,yt9215-enhanced` on the local CR881x DTS. Its private tagger module
 is `tag_yt921x_enhanced.ko`. The upstream YT921x/YT922x backports remain
@@ -19,8 +25,9 @@ Future NSS experiments use `nss-experiment`. See
 [current acceptance status](docs/cr881x/nss-qosmio-dsa-slices.md#current-acceptance-status)
 and the [daily packet-delivery matrix](docs/cr881x/nss-qinq-daily-traffic.md).
 The DONE baseline below is preserved; it does not imply every native-QinQ
-combination has been retested. End-to-end9K and two-member LACP still need
-suitable peers, and strict/weighted scheduler packet acceptance remains open.
+combination has been retested. End-to-end9K and two-member LACP are optional
+peer-dependent qualification items, and strict/weighted scheduler packet
+acceptance remains open.
 
 Key register-map references:
 - Canonical map: `docs/yt921x/yt9215-register-map.md`

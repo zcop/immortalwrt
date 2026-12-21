@@ -17,6 +17,15 @@ the [daily delivery matrix](nss-qinq-daily-traffic.md) and
 [initial migration tests](nss-qosmio-device-test.md). Older build logs and
 artifacts below retain their original scope.
 
+## Physical board scope
+
+The CR881x DTS describes four external YT9215S copper user ports, `lan1`
+through `lan3` and `wan`, each using a 1G internal PHY. YT9215S port 4 is a 1G
+secondary CPU link to GMAC0. Port 8 is a 2.5G primary CPU link to GMAC1. The
+2.5G link is internal to the router and is not an external user-facing port.
+The board DTS does not enable a USB controller. Hardware feature work in this
+tree is scoped to these ports and the peripherals described by this DTS.
+
 ## Sources and branch ownership
 
 - Development branch: `nss-experiment`; `master` is the release/build branch.

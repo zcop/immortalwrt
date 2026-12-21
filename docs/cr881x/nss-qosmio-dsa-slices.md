@@ -25,7 +25,7 @@ time; their old "remaining" counts are not the current backlog.
 | --- | --- | --- |
 | Slices01–19: DSA/VLAN/lifecycle foundation | Scoped packet and lifecycle gates accepted, including build19 existing-flow reacceleration | Original build08 audit restrictions are historical; general egress flower remains unsupported |
 | Slice20: standard customer QinQ | Multiport, raw-conduit and tag matrix accepted | Host forwarding; no triple-tag NSS acceleration |
-| Slice21: host load/MTU | Bounded host-pressure and runtime MTU gates accepted | External2.5G saturation, sustained jumbo pressure and end-to-end9K need suitable endpoints |
+| Slice21: host load/MTU | Bounded host-pressure and runtime MTU gates accepted | External2.5G saturation is outside this board's external-port topology. Sustained jumbo pressure and end-to-end9K need suitable endpoints |
 | Slice22: capture | Installed libraries, utility, filters and VLAN metadata accepted | NSS and switch bulk traffic can bypass CPU capture |
 | Slice23: node/topology stress |64-node admission/promotion, allocation recovery and surviving TCP churn accepted | Bounded stress does not establish long-term reliability |
 | Slice24: L2 and policy | Multicast join/leave, PCP queues, TBF and raw802.1X gates accepted | General egress flower, software storm containment, bridged802.1X and two-member LACP remain limited/open |
@@ -1457,7 +1457,7 @@ under stress belongs to the remaining matrix, not a new implementation claim.
 | Slice | Remaining work | Acceptance gate |
 | --- | --- | --- |
 |20 | Complete standard-mode customer-QinQ packet coverage | Multiport separation and delivery, secondary raw conduit, DEI1 and additional S/C combinations; preserve customer tags and exact port identity |
-|21 | Host-path load and MTU boundaries | Controlled2.5G host load, end-to-end9K where endpoints permit, correct oversize handling, bounded CPU pressure and clean recovery |
+|21 | Host-path load and MTU boundaries | Controlled1G host load, end-to-end9K where endpoints permit, correct oversize handling, bounded CPU pressure and clean recovery |
 |22 | Capture integration accepted below | Installed-library native and legacy capture, live/offline filters and VLAN metadata; new package tested from RAM; CPU-bypassed visibility limits measured |
 |23 | Bounded NSS node/topology stress accepted below |64-node capacity and promotion, real allocation retries and reuse, twelve bridge/VLAN waves with a surviving accelerated TCP session; failure cleanup checked with actual C |
 |24 | Remaining policy and L2 parity | General egress-TC behavior, PCP queues,802.1X/storm policy during accelerated flows, multicast receive/leave, and two-member LACP/load distribution |
@@ -1704,10 +1704,11 @@ WARN/Oops/panic. Windows remains WAN/VLAN0/Jumbo Disabled; Linux remains LAN3
 at MTU1500. No temporary HTTP service or task MTU guard remains active.
 
 The host-pressure and bounded MTU packet gates are accepted on this topology.
-Sustained2.5Gbps host load, sustained jumbo-buffer pressure and true routed9K
-acceleration remain unmeasured: the available external links are1Gbps and the
-Windows endpoint cannot originate full-size jumbo replies. These limits are
-not inferred as either pass or fail. The remaining functional plan is slices22
+External2.5Gbps host load is outside this board's external-port topology.
+Sustained jumbo-buffer pressure and true routed9K acceleration remain
+unmeasured because the available external links are1Gbps and the Windows
+endpoint cannot originate full-size jumbo replies. These limits are not
+inferred as either pass or fail. The remaining functional plan is slices22
 through25; those capacity checks are retained explicitly for suitable hardware.
 Native24 predates the separate standard-kernel patch; standard25 validates that
 patch. Neither image is a new release. The native top-level build configuration
@@ -2119,10 +2120,11 @@ settings and four filter registers are restored; loop protection remains on.
 This finding concerns the software approximation, not the established vendor
 hardware storm-rate feature, and is not routed-NSS storm-policy acceptance.
 
-Open gates are the scheduler correction above, software storm containment,
-bridged802.1X, broader dynamic-learning/multicast scheduling, and real two-member
-LACP/load distribution. The user has only the current one-NIC computers, so the
-LACP peer is unavailable. Slice21's external2.5G/9K limits remain separate.
+Open gates are scheduler packet acceptance, software storm containment,
+bridged802.1X and broader dynamic-learning/multicast scheduling. Two-member
+LACP/load distribution is deferred because the current one-NIC computers do
+not provide a peer. External2.5G testing is outside the board topology.
+Slice21's9K endpoint limit remains separate.
 
 ## Slice25: IPv6 acceleration, cold boot and ordinary reboot
 

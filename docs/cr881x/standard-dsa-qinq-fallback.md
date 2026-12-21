@@ -8,8 +8,9 @@ additional TPID/VID/PCP/DEI combinations. NSS is absent in this mode.
 
 This is a separately built profile, not the installed native31 transport or
 its on-device native30 fallback. Verified standard-image backups are retained.
-Full external2.5G host saturation and sustained jumbo pressure remain
-unmeasured; the available endpoint links are1G. See
+External2.5G host saturation is outside this board's external-port topology.
+Sustained jumbo pressure remains unmeasured, and the available endpoint links
+are1G. See
 [current acceptance status](nss-qosmio-dsa-slices.md#current-acceptance-status).
 
 `configs/xiaomi_cr881x_standard_dsa.config` selects the ordinary CR881x DTS,
