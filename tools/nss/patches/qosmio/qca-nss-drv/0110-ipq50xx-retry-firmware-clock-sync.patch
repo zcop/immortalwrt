@@ -1,0 +1,74 @@
+nss: ipq50xx: retry firmware clock synchronization
+
+--- a/nss_hal/include/nss_hal.h
++++ b/nss_hal/include/nss_hal.h
+@@ -48,7 +48,7 @@
+ #endif
+ #if defined(NSS_HAL_IPQ50XX_SUPPORT)
+ extern struct nss_hal_ops nss_hal_ipq50xx_ops;
+-void nss_hal_ipq50xx_sync_clock(struct nss_ctx_instance *nss_ctx);
++bool nss_hal_ipq50xx_sync_clock(struct nss_ctx_instance *nss_ctx);
+ #endif
+ #if defined(NSS_HAL_FSM9010_SUPPORT)
+ extern struct nss_hal_ops nss_hal_fsm9010_ops;
+--- a/nss_hal/nss_hal.c
++++ b/nss_hal/nss_hal.c
+@@ -28,6 +28,7 @@
+ #include <linux/of.h>
+ #include <linux/irq.h>
+ #include <linux/ethtool.h>
++#include <linux/delay.h>
+ 
+ #include "nss_hal.h"
+ #include "nss_core.h"
+@@ -863,8 +864,17 @@
+ 	nss_info("%px: All resources initialized and nss core%d has been brought out of reset", nss_ctx, nss_dev->id);
+ 	nss_bootwait();
+ #ifdef NSS_HAL_IPQ50XX_SUPPORT
+-	if (READ_ONCE(nss_ctx->state) == NSS_CORE_STATE_INITIALIZED)
+-		nss_hal_ipq50xx_sync_clock(nss_ctx);
++	{
++		int sync_try;
++
++		for (sync_try = 0; sync_try < 3; sync_try++) {
++			if (sync_try)
++				msleep(100);
++			if (READ_ONCE(nss_ctx->state) == NSS_CORE_STATE_INITIALIZED &&
++			    nss_hal_ipq50xx_sync_clock(nss_ctx))
++				break;
++		}
++	}
+ #endif
+ 	goto out;
+ 
+--- a/nss_hal/ipq50xx/nss_hal_pvt.c
++++ b/nss_hal/ipq50xx/nss_hal_pvt.c
+@@ -101,9 +101,10 @@
+  * Inform the running firmware of the clock selected before reset release.
+  * The firmware's initial shaper timebase may differ from the actual rate.
+  */
+-void nss_hal_ipq50xx_sync_clock(struct nss_ctx_instance *nss_ctx)
++bool nss_hal_ipq50xx_sync_clock(struct nss_ctx_instance *nss_ctx)
+ {
+ 	nss_tx_status_t status;
++	bool synced = false;
+ 	bool stats_enable;
+ 	u32 rate;
+ 
+@@ -121,12 +122,15 @@
+ 	status = nss_freq_change(nss_ctx, rate, stats_enable, 0);
+ 	if (status == NSS_TX_SUCCESS)
+ 		status = nss_freq_change(nss_ctx, rate, stats_enable, 1);
+-	if (status != NSS_TX_SUCCESS)
++	if (status == NSS_TX_SUCCESS)
++		synced = true;
++	else
+ 		dev_warn(nss_ctx->dev, "Failed to synchronize NSS clock at %u Hz: %d\n",
+ 			 rate, status);
+ 
+ unlock:
+ 	mutex_unlock(&nss_top_main.wq_lock);
++	return synced;
+ }
+ 
+ /*

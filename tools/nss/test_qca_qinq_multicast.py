@@ -14,7 +14,7 @@ kernel = Path(os.environ['NSS_MC_KERNEL']) if 'NSS_MC_KERNEL' in os.environ else
 
 def function(path, name):
     code = (kernel / path).read_text()
-    match = re.search(r'(?:static (?:inline )?)?(?:bool|int|u16|u64) ' +
+    match = re.search(r'(?:static (?:inline )?)?(?:bool|int|u16|u64|void) ' +
                       name + r'\([^;{}]*\)\n\{', code)
     assert match, name
     pos, braces = match.end(), 1
@@ -293,6 +293,69 @@ int main(void)
 source = '\n'.join((bridge_mock,
     function('net/bridge/br_multicast.c', 'br_qinq_ipv4_mc_members'), bridge_checks))
 with tempfile.TemporaryDirectory(prefix='qca-qinq-mdb-') as tmp:
+    cfile = Path(tmp) / 'check.c'
+    binary = Path(tmp) / 'check'
+    cfile.write_text(source)
+    subprocess.run(['cc', '-std=gnu11', '-Wall', '-Werror', str(cfile), '-o', str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+stp_mock = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t __be32;
+#define BR_STATE_FORWARDING 3
+#define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define READ_ONCE(v) (v)
+#define spin_lock_bh(p) assert(!(*p)++)
+#define spin_unlock_bh(p) assert((*p)-- == 1)
+#define mod_delayed_work(wq, work, delay) (*(work) = true)
+struct qca8k_qinq_mc { __be32 group; u8 ports; };
+struct qca8k_priv {
+    struct qca8k_qinq_mc qinq_mc[3];
+    __be32 qinq_mc_pruned[7][3], qinq_mc_pending[3];
+    bool qinq_mc_watch, qinq_mc_work;
+    int qinq_mc_pending_lock;
+};
+static int qca8k_qinq_mc_remove(struct qca8k_priv *priv, struct qca8k_qinq_mc *mc)
+{
+    memset(mc, 0, sizeof(*mc));
+    return 0;
+}
+'''
+stp_checks = r'''
+int main(void)
+{
+    struct qca8k_priv p = { .qinq_mc_watch = true,
+        .qinq_mc = { { 11, BIT(1) }, { 22, BIT(2) }, { 33, BIT(1) | BIT(2) } } };
+
+    qca8k_qinq_mc_stp(&p, 1, 0);
+    assert(!p.qinq_mc[0].group && p.qinq_mc[1].group == 22 && !p.qinq_mc[2].group);
+    qca8k_qinq_mc_stp(&p, 1, 2);
+    assert(!p.qinq_mc_work);
+    /* The slot has a new owner and another port recovers first. */
+    p.qinq_mc[0] = (struct qca8k_qinq_mc){44, BIT(2)};
+    qca8k_qinq_mc_stp(&p, 2, BR_STATE_FORWARDING);
+    assert(p.qinq_mc_work && !p.qinq_mc_pending[0]);
+    p.qinq_mc_work = false;
+    qca8k_qinq_mc_stp(&p, 1, BR_STATE_FORWARDING);
+    assert(p.qinq_mc_work && p.qinq_mc_pending[0] == 11 && p.qinq_mc_pending[1] == 33);
+    assert(!p.qinq_mc_pending[2] && p.qinq_mc[0].group == 44);
+    memset(p.qinq_mc_pending, 0, sizeof(p.qinq_mc_pending));
+    qca8k_qinq_mc_stp(&p, 1, BR_STATE_FORWARDING);
+    assert(!p.qinq_mc_pending[0] && !p.qinq_mc_pending_lock);
+    puts("PASS: STP recovery requeues pruned group addresses for fresh MDB lookup");
+}
+'''
+qinq = 'drivers/net/dsa/qca/qca8k-qinq.c'
+source = '\n'.join((stp_mock, function(qinq, 'qca8k_qinq_mc_prune_port'),
+                    function(qinq, 'qca8k_qinq_mc_queue'),
+                    function(qinq, 'qca8k_qinq_mc_stp'), stp_checks))
+with tempfile.TemporaryDirectory(prefix='qca-qinq-stp-') as tmp:
     cfile = Path(tmp) / 'check.c'
     binary = Path(tmp) / 'check'
     cfile.write_text(source)

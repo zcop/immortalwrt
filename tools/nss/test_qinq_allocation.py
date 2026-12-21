@@ -758,6 +758,32 @@ static void test_partial_reconciliation(void)
 	dsa_nss_destroy_nodes(NULL, "cleanup");
 }
 
+static void test_unready_resync(void)
+{
+	int root_if;
+
+	fixtures_reset();
+	want_add(3072, 0, 3, &lan1);
+	want_add(3072, 100, 3, &lan1);
+	alloc_limit = 8;
+	if (dsa_nss_resync(dsa_nss_generation))
+		fail("unready: first resync failed");
+	root_if = dsa_nss_nodes[0].if_num;
+	dsa_nss_nodes[1].ready = false;
+	if (dsa_nss_resync(dsa_nss_generation) ||
+	    dsa_nss_nodes[0].if_num != root_if ||
+	    dsa_nss_lookup(3, 3072, 100) < 0 || count_events(EV_DEALLOC) != 1)
+		fail("unready: leaf was not replaced independently");
+	dsa_nss_nodes[0].ready = false;
+	if (dsa_nss_resync(dsa_nss_generation) ||
+	    dsa_nss_lookup(3, 3072, 100) < 0 || count_events(EV_DEALLOC) != 3)
+		fail("unready: root and its child were not rebuilt");
+	check_ledger("unready");
+	dsa_nss_destroy_nodes(NULL, "cleanup");
+	expect_dev("unready cleanup", &lan1, 0);
+	printf("PASS: unready roots and leaves cannot satisfy resync\n");
+}
+
 static void test_idempotent_resync(void)
 {
 	int allocs, deallocs, unregisters, creates, destroys, root_if, leaf_if;
@@ -806,6 +832,7 @@ int main(void)
 	test_stage_failures();
 	test_shortage_recovery();
 	test_partial_reconciliation();
+	test_unready_resync();
 	test_idempotent_resync();
 	struct net_device bridge = { .name = "bridge", .bridge = true };
 	struct net_device upper = { .name = "upper", .real = &bridge };

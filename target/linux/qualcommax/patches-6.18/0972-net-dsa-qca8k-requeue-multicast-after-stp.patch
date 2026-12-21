@@ -1,0 +1,102 @@
+net: dsa: qca8k: requeue pruned QinQ multicast groups after STP recovery
+
+--- a/drivers/net/dsa/qca/qca8k.h
++++ b/drivers/net/dsa/qca/qca8k.h
+@@ -479,6 +479,7 @@
+ 	bool qinq;
+ 	bool qinq_acl_owned;
+ 	bool qinq_mc_watch;
++	__be32 qinq_mc_pruned[QCA8K_NUM_PORTS][QCA8K_QINQ_MAX_MC];
+ 	struct notifier_block qinq_mc_nb;
+ 	struct delayed_work qinq_mc_work;
+ 	spinlock_t qinq_mc_pending_lock;
+@@ -549,7 +550,7 @@
+ 			     unsigned int count, struct dsa_qinq_ipv4_mc_path *path);
+ void qca8k_qinq_ipv4_mc_sync(struct dsa_switch *ds, struct dsa_db db,
+ 			    __be32 group);
+-int qca8k_qinq_mc_prune_port(struct qca8k_priv *priv, int port);
++void qca8k_qinq_mc_stp(struct qca8k_priv *priv, int port, u8 state);
+ int qca8k_qinq_block_native(struct qca8k_priv *priv, int port);
+ int qca8k_qinq_vlan_add(struct dsa_switch *ds, int port, u16 vid, u16 flags);
+ int qca8k_qinq_vlan_del(struct dsa_switch *ds, int port, u16 vid);
+--- a/drivers/net/dsa/qca/qca8k-qinq.c
++++ b/drivers/net/dsa/qca/qca8k-qinq.c
+@@ -224,6 +224,8 @@
+ 	return ret;
+ }
+ 
++static int qca8k_qinq_mc_prune_port(struct qca8k_priv *priv, int port,
++				    __be32 *pruned);
+ 
+ /* A native domain being removed must cease granting TX before its VTU
+  * entry is deleted. The next PVID add publishes its replacement rule.
+@@ -235,7 +237,7 @@
+ 
+ 	if (port < 1 || port > 4)
+ 		return 0;
+-	ret = qca8k_qinq_mc_prune_port(priv, port);
++	ret = qca8k_qinq_mc_prune_port(priv, port, NULL);
+ 	if (ret)
+ 		return ret;
+ 	ret = qca8k_qinq_rule(priv, 89 + port, empty, empty, action);
+@@ -344,7 +346,8 @@
+ 	return ret;
+ }
+ 
+-int qca8k_qinq_mc_prune_port(struct qca8k_priv *priv, int port)
++static int qca8k_qinq_mc_prune_port(struct qca8k_priv *priv, int port,
++				    __be32 *pruned)
+ {
+ 	int i, ret;
+ 
+@@ -353,6 +356,8 @@
+ 
+ 		if (!mc->group || !(mc->ports & BIT(port)))
+ 			continue;
++		if (pruned)
++			pruned[i] = mc->group;
+ 		ret = qca8k_qinq_mc_remove(priv, mc);
+ 		if (ret)
+ 			return ret;
+@@ -568,6 +573,28 @@
+ 	mod_delayed_work(system_wq, &priv->qinq_mc_work, 0);
+ }
+ 
++/* Pruning clears the hardware entries. Keep only group addresses across
++ * non-forwarding states so the worker can query the live MDB on recovery.
++ */
++void qca8k_qinq_mc_stp(struct qca8k_priv *priv, int port, u8 state)
++{
++	__be32 *pruned = priv->qinq_mc_pruned[port];
++	int i;
++
++	if (state != BR_STATE_FORWARDING) {
++		qca8k_qinq_mc_prune_port(priv, port, pruned);
++		return;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(priv->qinq_mc); i++) {
++		if (!pruned[i])
++			continue;
++		qca8k_qinq_mc_queue(priv, pruned[i]);
++		pruned[i] = 0;
++	}
++	qca8k_qinq_mc_queue(priv, 0);
++}
++
+ /* Changes to multicast policy can originate under the bridge spinlock. */
+ static int qca8k_qinq_mc_policy_event(struct notifier_block *nb,
+ 				     unsigned long event, void *ptr)
+--- a/drivers/net/dsa/qca/qca8k-common.c
++++ b/drivers/net/dsa/qca/qca8k-common.c
+@@ -636,8 +636,8 @@
+ 		break;
+ 	}
+ 
+-	if (priv->qinq && state != BR_STATE_FORWARDING)
+-		qca8k_qinq_mc_prune_port(priv, port);
++	if (priv->qinq)
++		qca8k_qinq_mc_stp(priv, port, state);
+ 	qca8k_rmw(priv, QCA8K_PORT_LOOKUP_CTRL(port),
+ 		  QCA8K_PORT_LOOKUP_STATE_MASK, stp_state);
+ 

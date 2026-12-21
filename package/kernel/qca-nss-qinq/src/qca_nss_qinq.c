@@ -616,7 +616,7 @@ static bool dsa_nss_node_matches(const struct dsa_nss_node *n,
 {
 	const struct dsa_nss_node *root;
 
-	if (n->if_num < 0 || n->svid != w->svid || n->vid != w->vid ||
+	if (!n->ready || n->if_num < 0 || n->svid != w->svid || n->vid != w->vid ||
 	    n->phys_if != w->phys_if || n->ndev != w->ndev ||
 	    n->mtu != w->ndev->mtu ||
 	    !ether_addr_equal(n->mac, w->ndev->dev_addr))

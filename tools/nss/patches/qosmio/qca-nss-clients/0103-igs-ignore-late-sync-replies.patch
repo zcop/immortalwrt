@@ -1,0 +1,67 @@
+nss_ifb: match synchronous replies to the request that sent them
+
+--- a/nss_qdisc/igs/nss_ifb.c
++++ b/nss_qdisc/igs/nss_ifb.c
+@@ -36,6 +36,8 @@
+ static struct nss_ifb_msg_response {
+ 	struct semaphore sem;
+ 	wait_queue_head_t wq;
++	spinlock_t lock;
++	unsigned long cookie;
+ 	enum nss_cmn_response response;
+ 	bool cond;
+ } msg_response;
+@@ -176,8 +178,14 @@
+  */
+ static void nss_ifb_wake_up_cb(void *app_data, struct nss_if_msg *nim)
+ {
++	spin_lock_bh(&msg_response.lock);
++	if ((unsigned long)app_data != msg_response.cookie || !msg_response.cond) {
++		spin_unlock_bh(&msg_response.lock);
++		return;
++	}
+ 	msg_response.response = nim->cm.response;
+ 	smp_store_release(&msg_response.cond, 0);
++	spin_unlock_bh(&msg_response.lock);
+ 	wake_up(&msg_response.wq);
+ }
+ 
+@@ -285,8 +293,20 @@
+ 		return -1;
+ 	}
+ 
++	/* Only these two operations use nss_ifb_wake_up_cb. Other callbacks
++	 * need their original app_data pointer.
++	 */
++	if (config != NSS_IFB_SET_IGS_NODE && config != NSS_IFB_SET_NEXTHOP)
++		return -EINVAL;
++
+ 	down(&msg_response.sem);
++	/* NSS echoes app_data. Serialize rearming with the reply so an old
++	 * response cannot complete a later request after a timeout.
++	 */
++	spin_lock_bh(&msg_response.lock);
++	nim.cm.app_data = ++msg_response.cookie;
+ 	WRITE_ONCE(msg_response.cond, 1);
++	spin_unlock_bh(&msg_response.lock);
+ 	ret = nss_if_tx_msg(nss_igs_get_context(), &nim);
+ 	if (ret != NSS_TX_SUCCESS) {
+ 		up(&msg_response.sem);
+@@ -300,8 +320,8 @@
+ 		up(&msg_response.sem);
+ 		return -1;
+ 	} else if (msg_response.response != NSS_CMN_RESPONSE_ACK) {
++		nss_igs_error("config for attach interface msg return with response: %d\n", msg_response.response);
+ 		up(&msg_response.sem);
+-		nss_igs_error("config for attach interface msg return with response: %d\n", msg_response.response);
+ 		return -1;
+ 	}
+ 
+@@ -447,6 +467,7 @@
+  */
+ void nss_ifb_init()
+ {
++	spin_lock_init(&msg_response.lock);
+ 	sema_init(&msg_response.sem, 1);
+ 	init_waitqueue_head(&msg_response.wq);
+ }
