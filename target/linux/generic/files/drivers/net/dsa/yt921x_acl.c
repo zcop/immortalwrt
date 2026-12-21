@@ -2020,7 +2020,8 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 	best_free = UINT_MAX;
 	blkid = UINT_MAX;
 	for (unsigned int i = 0; i < YT921X_ACL_BLK_NUM; i++) {
-		if (priv->qinq && i == YT921X_QINQ_ACL_BLOCK)
+		if ((priv->qinq && i == YT921X_QINQ_ACL_BLOCK) ||
+		    yt921x_qinq_mc_owns_block(priv, i))
 			continue;
 		used = priv->acl.useds[i];
 		used_total += used;

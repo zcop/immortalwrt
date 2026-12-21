@@ -206,6 +206,7 @@ static int yt921x_dsa_setup(struct dsa_switch *ds)
 	}
 
 	yt921x_fdb_sync_start(priv);
+	yt921x_qinq_mc_start(priv);
 	return 0;
 }
 
@@ -213,6 +214,7 @@ static void yt921x_dsa_teardown(struct dsa_switch *ds)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
 
+	yt921x_qinq_mc_stop(priv);
 	yt921x_fdb_sync_stop(priv);
 	if (ds->tag_8021q_ctx) {
 		rtnl_lock();
@@ -286,6 +288,9 @@ static const struct dsa_switch_ops yt921x_dsa_switch_ops = {
 	.set_ageing_time	= yt921x_dsa_set_ageing_time,
 	.port_fdb_del		= yt921x_dsa_port_fdb_del,
 	.port_fdb_add		= yt921x_dsa_port_fdb_add,
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_QINQ_MC)
+	.qinq_ipv4_mc_path	= yt921x_qinq_mc_path,
+#endif
 	.port_mdb_del		= yt921x_dsa_port_mdb_del,
 	.port_mdb_add		= yt921x_dsa_port_mdb_add,
 	/* vlan */
@@ -329,6 +334,7 @@ static void yt921x_mdio_shutdown(struct mdio_device *mdiodev)
 	if (!priv)
 		return;
 
+	yt921x_qinq_mc_stop(priv);
 	yt921x_fdb_sync_stop(priv);
 	for (size_t i = ARRAY_SIZE(priv->ports); i-- > 0; ) {
 		struct yt921x_port *pp = &priv->ports[i];
