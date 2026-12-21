@@ -161,9 +161,10 @@ restoring membership restored it. PVID changes alone do not remove membership;
 the initial contrary expectation was corrected in the recorded test. Multicast
 receiver/leave tests are still pending.
 
-Customer VID namespace, direct VLAN uppers,
-explicit standard-DSA/customer-QinQ fallback, capture decoding and flow
-regeneration remain to be implemented and validated in the order of the audit.
+At this initial checkpoint, customer VID namespace and direct VLAN uppers had
+not yet been implemented. Later slices add and validate those paths, along
+with explicit standard-DSA/customer-QinQ fallback and capture decoding. Flow
+regeneration remains a separate acceptance boundary.
 The cross-conduit source review is advisory: generic tag_8021q installs internal
 VIDs on both CPU ports. An outer port-identity SVID and a VTU entry used for the
 inner forwarding domain are distinct roles even when their numeric IDs match.
@@ -2063,14 +2064,13 @@ register/qdisc/config restoration passes after each run. The flow/mode-address
 gate passes; complete ETS acceptance does not.
 
 The separate SP assertion reads0xdeadbeef at0x300408. Vendor metadata identifies
-0x300400 as the single-entry `flush_cfg`; the existing Linux macro instead
-assumes a per-port SP bitmap there. Vendor queue priority uses C/E priority
-fields in the packed flow table, and mode groups resolve by priority. A second
-bounded external source investigation completes without scope violations and
-corroborates this existing discrepancy, which the primary checks against the
-original vendor files. This is a Linux mapping issue, not missing hardware.
-The next scheduler fix must replace that SP assumption, resolve priority groups,
-preserve vendor queue-update ordering and test actual strict/weighted contention.
+0x300400 as the single-entry `flush_cfg`, not a per-port SP bitmap. Vendor
+queue priority uses C/E priority fields in the packed flow table, and mode
+groups resolve by priority. The installed candidate follows that flush
+transaction and priority-group mapping. Source and harness checks are passing,
+but the native31 packet fixture still does not show strict precedence or the
+requested weighted share. This remains a hardware acceptance failure with no
+justified register remapping from the current evidence.
 
 ### Image, review and restoration
 

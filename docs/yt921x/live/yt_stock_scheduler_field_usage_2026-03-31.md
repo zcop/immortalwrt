@@ -14,6 +14,11 @@
 - `0xe7` -> `0x342000`
 - `0xe8` -> `0x343000`
 
+`0x300400` is the single-entry queue-flush command used by the stock SP
+update path. Its presence in `fal_tiger_qos_schedule_sp_set()` does not make
+it a per-port strict-priority bitmap. The queue precedence value comes from
+the `0xe6` C/E priority fields that the same path updates after the flush.
+
 ## Confirmed Function -> Field-ID Mapping
 
 ### `fal_tiger_qos_schedule_sp_set`
@@ -52,3 +57,6 @@ Observed behavior:
 - Table and field IDs above are high-confidence (direct call-site evidence).
 - Semantic naming of each bitfield remains medium-confidence without complete
   live A/B for every field combination.
+- The stock call path proves the flush transaction and field locations. It does
+  not by itself prove packet-level strict-priority or weighted scheduling on
+  this board.
