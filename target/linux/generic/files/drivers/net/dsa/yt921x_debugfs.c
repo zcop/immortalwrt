@@ -7,6 +7,7 @@
  */
 
 #include "yt921x_internal.h"
+#include <linux/dsa/yt921x_qinq.h>
 
 #if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
 static int yt921x_rma_ctrl_action_set(u32 *ctrl,
@@ -636,18 +637,25 @@ static int yt921x_proc_reply_vlan_mode(struct yt921x_priv *priv)
 	return 0;
 }
 
-static int yt921x_proc_apply_vlan_fid_mode(struct yt921x_priv *priv)
+static int yt921x_proc_apply_vlan_fid_mode(struct yt921x_priv *priv, u8 mode,
+					   u16 svl_fid)
 {
-	u16 svl_fid = priv->vlan_svl_fid ? : 1;
+	bool svl = mode == YT921X_VLAN_FID_MODE_SVL;
 	u16 native_svids[YT921X_PORT_NUM];
 	unsigned int num_native_svids = 0, i;
+	struct dsa_port *dp;
+	bool failed = false;
+	u64 *old;
 	u16 vid;
 	int res;
 
+	lockdep_assert_held(&priv->reg_lock);
+	svl_fid = svl_fid ? : 1;
 	if (priv->qinq) {
-		struct dsa_port *dp;
 		u32 svid_ports;
 
+		if (svl && !dsa_yt921x_qinq_customer_vid_valid(&priv->ds, svl_fid))
+			return -EINVAL;
 		res = yt921x_reg_read(priv, YT921X_LOOK_UP_VLAN_SEL, &svid_ports);
 		if (res)
 			return res;
@@ -659,36 +667,80 @@ static int yt921x_proc_apply_vlan_fid_mode(struct yt921x_priv *priv)
 					dsa_tag_8021q_standalone_vid(dp);
 	}
 
-	for (vid = 1; vid < YT921X_VID_UNAWARE; vid++) {
-		u64 ctrl64;
-		u16 fid;
+	res = yt921x_fdb_check_fid_change(priv);
+	if (res)
+		return res;
+	old = kvcalloc(YT921X_VID_UNAWARE, sizeof(*old), GFP_KERNEL);
+	if (!old)
+		return -ENOMEM;
 
+	/* Snapshot every eligible row before the first write. A zero slot
+	 * cannot be an active row, which always has at least one member.
+	 */
+	for (vid = 1; vid < YT921X_VID_UNAWARE; vid++) {
 		for (i = 0; i < num_native_svids; i++)
 			if (vid == native_svids[i])
 				break;
 		if (i < num_native_svids)
 			continue;
-
-		res = yt921x_reg64_read(priv, YT921X_VLANn_CTRL(vid), &ctrl64);
+		res = yt921x_reg64_read(priv, YT921X_VLANn_CTRL(vid), &old[vid]);
 		if (res)
-			return res;
-
-		if (!(ctrl64 & YT921X_VLAN_CTRL_PORTS_M))
-			continue;
-
-		fid = (priv->vlan_fid_mode == YT921X_VLAN_FID_MODE_SVL) ?
-			svl_fid : vid;
-		ctrl64 &= ~(YT921X_VLAN_CTRL_FID_M | YT921X_VLAN_CTRL_SVL_EN);
-		ctrl64 |= YT921X_VLAN_CTRL_FID(fid);
-		if (priv->vlan_fid_mode == YT921X_VLAN_FID_MODE_SVL)
-			ctrl64 |= YT921X_VLAN_CTRL_SVL_EN;
-
-		res = yt921x_reg64_write(priv, YT921X_VLANn_CTRL(vid), ctrl64);
-		if (res)
-			return res;
+			goto out;
+		if (!(old[vid] & YT921X_VLAN_CTRL_PORTS_M))
+			old[vid] = 0;
 	}
 
-	return 0;
+	for (vid = 1; vid < YT921X_VID_UNAWARE; vid++) {
+		u64 row;
+
+		if (!old[vid])
+			continue;
+		row = old[vid] & ~(YT921X_VLAN_CTRL_FID_M | YT921X_VLAN_CTRL_SVL_EN);
+		row |= YT921X_VLAN_CTRL_FID(svl ? svl_fid : vid);
+		if (svl)
+			row |= YT921X_VLAN_CTRL_SVL_EN;
+		if (row == old[vid]) {
+			old[vid] = 0;
+			continue;
+		}
+		res = yt921x_reg64_write(priv, YT921X_VLANn_CTRL(vid), row);
+		if (res)
+			goto rollback;
+	}
+
+	dsa_switch_for_each_user_port(dp, &priv->ds) {
+		res = yt921x_fdb_flush_port(priv, dp->index, false);
+		if (res) {
+			vid = YT921X_VID_UNAWARE - 1;
+			goto rollback;
+		}
+	}
+	priv->vlan_fid_mode = mode;
+	if (svl)
+		priv->vlan_svl_fid = svl_fid;
+	goto out;
+
+rollback:
+	/* Include the failing row, since the low word may have landed. */
+	for (; vid; vid--) {
+		u64 value;
+
+		if (!old[vid])
+			continue;
+		if (yt921x_reg64_write(priv, YT921X_VLANn_CTRL(vid), old[vid]) ||
+		    yt921x_reg64_read(priv, YT921X_VLANn_CTRL(vid), &value) ||
+		    value != old[vid])
+			failed = true;
+	}
+	dsa_switch_for_each_user_port(dp, &priv->ds)
+		if (yt921x_fdb_flush_port(priv, dp->index, false))
+			failed = true;
+	if (failed)
+		dsa_switch_for_each_user_port(dp, &priv->ds)
+			yt921x_8021q_fault(priv, dp->index);
+out:
+	kvfree(old);
+	return res;
 }
 
 static int yt921x_proc_reply_vlan_fid_mode(struct yt921x_priv *priv)
@@ -2755,11 +2807,7 @@ vlan_mode_out:
 				}
 			}
 
-			priv->vlan_fid_mode = mode;
-			if (mode == YT921X_VLAN_FID_MODE_SVL)
-				priv->vlan_svl_fid = svl_fid;
-
-			res = yt921x_proc_apply_vlan_fid_mode(priv);
+			res = yt921x_proc_apply_vlan_fid_mode(priv, mode, svl_fid);
 			if (res)
 				goto vlan_fid_mode_out;
 

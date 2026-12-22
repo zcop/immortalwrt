@@ -458,6 +458,58 @@ yt921x_fdb_read(struct yt921x_priv *priv, unsigned char *addr, u16 *vidp,
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
+/* A static row cannot be migrated to a different FID without knowing
+ * its original Linux VLAN. Check slot zero and both GET_NEXT classes.
+ */
+int yt921x_fdb_check_fid_change(struct yt921x_priv *priv)
+{
+	const u32 types[] = {
+		YT921X_FDB_OP_NEXT_TYPE_UCAST, YT921X_FDB_OP_NEXT_TYPE_MCAST,
+	};
+	u32 base = YT921X_FDB_OP_MODE_INDEX | YT921X_FDB_OP_START;
+	unsigned char addr[ETH_ALEN];
+	u16 index = 0, fid, ports;
+	u8 status;
+	int res;
+
+	if (!hlist_empty(&priv->svl_entries))
+		return -EBUSY;
+	res = yt921x_reg_write(priv, YT921X_FDB_OP, base | YT921X_FDB_OP_OP_GET_ONE);
+	if (res)
+		return res;
+	res = yt921x_fdb_read(priv, addr, &fid, &ports, &index, &status);
+	if (res)
+		return res;
+	if (ports && status == YT921X_FDB_ENTRY_STATUS_STATIC)
+		return -EBUSY;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(types); i++) {
+		/* GET_NEXT at the last index hangs this ASIC. */
+		index = 0;
+		while (index < YT921X_FDB_NUM - 1) {
+			u32 cmd = base | types[i] | YT921X_FDB_OP_INDEX(index) |
+				  YT921X_FDB_OP_OP_GET_NEXT;
+			u16 prev = index;
+
+			res = yt921x_reg_write(priv, YT921X_FDB_OP, cmd);
+			if (res)
+				return res;
+			res = yt921x_fdb_read(priv, addr, &fid, &ports, &index, &status);
+			if (res)
+				return res;
+			if (!ports)
+				break;
+			if (index <= prev)
+				return -EIO;
+			if (status == YT921X_FDB_ENTRY_STATUS_STATIC)
+				return -EBUSY;
+		}
+	}
+	return 0;
+}
+#endif
+
 /* Exact diagnostic lookup, including multicast entries omitted by FDB dump.
  * Keep the command and all result words under the same register lock: raw
  * debugfs register accesses can race bridge MDB updates between operations.

@@ -28,11 +28,18 @@ EXTRACTED = [
     (L2_C, "yt921x_vlan_fid_for_vid"),
     (L2_C, "yt921x_vlan_del"),
     (L2_C, "yt921x_vlan_add"),
+    (L2_C, "yt921x_fdb_check_fid_change"),
     (DEBUGFS_C, "yt921x_proc_apply_vlan_fid_mode"),
 ]
 
 HEADER_MACROS = [
-    "YT921X_VID_UNAWARE",
+    "YT921X_VID_UNAWARE", "YT921X_PORT_NUM", "YT921X_LOOK_UP_VLAN_SEL",
+    "YT921X_LOOK_UP_VLAN_SEL_PORTn", "YT921X_FDB_NUM", "YT921X_FDB_OP",
+    "YT921X_FDB_OP_MODE_INDEX", "YT921X_FDB_OP_START", "YT921X_FDB_OP_INDEX",
+    "YT921X_FDB_OP_INDEX_M", "YT921X_FDB_OP_NEXT_TYPE", "YT921X_FDB_OP_NEXT_TYPE_M",
+    "YT921X_FDB_OP_NEXT_TYPE_UCAST", "YT921X_FDB_OP_NEXT_TYPE_MCAST",
+    "YT921X_FDB_OP_OP", "YT921X_FDB_OP_OP_M", "YT921X_FDB_OP_OP_GET_ONE",
+    "YT921X_FDB_OP_OP_GET_NEXT",
     "YT921X_VLANn_CTRL",
     "YT921X_VLAN_CTRL_PORTS_SHIFT",
     "YT921X_VLAN_CTRL_UNTAG_PORTS_SHIFT",
@@ -176,6 +183,7 @@ C_HARNESS = string.Template(
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -193,7 +201,24 @@ $header_macros
 #define YT921X_VLAN_FID_MODE_IVL 0
 #define YT921X_VLAN_FID_MODE_SVL $svl_value
 
+#define ETH_ALEN 6
+#define BIT(n) (1U << (n))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define GENMASK(h,l) GENMASK_ULL(h,l)
+#define kvcalloc(n,s,g) calloc(n,s)
+#define kvfree(p) free(p)
+#define lockdep_assert_held(p) ((void)0)
+#define YT921X_FDB_ENTRY_STATUS_STATIC 7
+#define hlist_empty(h) (!*(h))
+struct dsa_port {unsigned int index;};
+struct dsa_switch {struct dsa_port ports[4];};
+#define dsa_switch_for_each_user_port(dp, ds) \
+	for ((dp)=(ds)->ports; (dp)<(ds)->ports+4; (dp)++)
+#define dsa_tag_8021q_standalone_vid(dp) (3072 + (dp)->index)
+#define dsa_yt921x_qinq_customer_vid_valid(ds, vid) ((vid) < 3072)
 struct yt921x_priv {
+	bool qinq, svl_entries;
+	struct dsa_switch ds;
 	u8 vlan_fid_mode;
 	u16 vlan_svl_fid;
 };
@@ -205,7 +230,10 @@ static int read_fail_vid = -1;
 static int write_fail_vid = -1;
 static int read_fail_err;
 static int write_fail_err;
-static int failures;
+static int failures, faults, flush_error;
+static int static_type = -1;
+static u32 command;
+static bool write_partial;
 
 #define CHECK(cond) \
 	do { \
@@ -214,6 +242,53 @@ static int failures;
 			failures++; \
 		} \
 	} while (0)
+
+static int yt921x_reg_read(struct yt921x_priv *p, u32 r, u32 *v)
+{
+	(void)p;
+	CHECK(r == YT921X_LOOK_UP_VLAN_SEL);
+	*v = BIT(0);
+	return 0;
+}
+
+static int yt921x_reg_write(struct yt921x_priv *p, u32 reg, u32 val)
+{
+	(void)p;
+	CHECK(reg == YT921X_FDB_OP);
+	CHECK(FIELD_GET(YT921X_FDB_OP_INDEX_M, val) != YT921X_FDB_NUM - 1);
+	command = val;
+	return 0;
+}
+
+static int yt921x_fdb_read(struct yt921x_priv *p, u8 *addr, u16 *fid,
+			   u16 *ports, u16 *index, u8 *status)
+{
+	(void)p; (void)addr;
+	int type = FIELD_GET(YT921X_FDB_OP_NEXT_TYPE_M, command);
+	*ports = 0;
+	*fid = 50;
+	if (type == static_type || type == 2) {
+		*index = type ? YT921X_FDB_NUM - 1 : 0;
+		*ports = BIT(1);
+		*status = type == static_type ? YT921X_FDB_ENTRY_STATUS_STATIC : 1;
+	}
+	return 0;
+}
+
+static int yt921x_fdb_flush_port(struct yt921x_priv *p, int port, bool all)
+{
+	(void)p; (void)port;
+	int err = flush_error;
+	flush_error = 0;
+	CHECK(!all);
+	return err;
+}
+
+static void yt921x_8021q_fault(struct yt921x_priv *p, int port)
+{
+	(void)p;
+	faults |= BIT(port);
+}
 
 static int vid_of(u32 reg)
 {
@@ -248,8 +323,13 @@ int yt921x_reg64_write(struct yt921x_priv *priv, u32 reg, u64 val)
 	write_count++;
 	if (vid < 0)
 		return -EINVAL;
-	if (vid == write_fail_vid)
+	if (vid == write_fail_vid) {
+		if (write_partial) {
+			vlan_regs[vid] = val;
+			write_fail_vid = -1;
+		}
 		return write_fail_err < 0 ? write_fail_err : -EIO;
+	}
 	vlan_regs[vid] = val;
 	return 0;
 }
@@ -277,6 +357,9 @@ $functions
 
 static void reset_state(struct yt921x_priv *priv)
 {
+	memset(priv, 0, sizeof(*priv));
+	for (unsigned int i = 0; i < 4; i++)
+		priv->ds.ports[i].index = i;
 	memset(vlan_regs, 0, sizeof(vlan_regs));
 	write_count = 0;
 	read_fail_vid = -1;
@@ -377,7 +460,7 @@ static void test_apply(struct yt921x_priv *priv)
 	vlan_regs[500] = empty;
 
 	write_count = 0;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == 0);
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 0, 0) == 0);
 	CHECK(write_count == 3);
 	for (i = 0; i < 3; i++) {
 		CHECK(FIELD_GET(YT921X_VLAN_CTRL_FID_M, vlan_regs[vids[i]]) ==
@@ -389,10 +472,8 @@ static void test_apply(struct yt921x_priv *priv)
 	CHECK(vlan_regs[0] == vid0);
 	CHECK(vlan_regs[500] == empty);
 
-	priv->vlan_fid_mode = YT921X_VLAN_FID_MODE_SVL;
-	priv->vlan_svl_fid = 3088;
 	write_count = 0;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == 0);
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 3088) == 0);
 	CHECK(write_count == 3);
 	for (i = 0; i < 3; i++) {
 		CHECK(FIELD_GET(YT921X_VLAN_CTRL_FID_M, vlan_regs[vids[i]]) ==
@@ -402,17 +483,14 @@ static void test_apply(struct yt921x_priv *priv)
 	CHECK(vlan_regs[0] == vid0);
 	CHECK(vlan_regs[500] == empty);
 
-	priv->vlan_fid_mode = YT921X_VLAN_FID_MODE_IVL;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == 0);
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 0, 0) == 0);
 	for (i = 0; i < 3; i++) {
 		CHECK(FIELD_GET(YT921X_VLAN_CTRL_FID_M, vlan_regs[vids[i]]) ==
 		      vids[i]);
 		CHECK(!(vlan_regs[vids[i]] & YT921X_VLAN_CTRL_SVL_EN));
 	}
 
-	priv->vlan_fid_mode = YT921X_VLAN_FID_MODE_SVL;
-	priv->vlan_svl_fid = 0;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == 0);
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 0) == 0);
 	for (i = 0; i < 3; i++) {
 		CHECK(FIELD_GET(YT921X_VLAN_CTRL_FID_M, vlan_regs[vids[i]]) == 1);
 		CHECK(vlan_regs[vids[i]] & YT921X_VLAN_CTRL_SVL_EN);
@@ -448,15 +526,48 @@ static void test_errors(struct yt921x_priv *priv)
 
 	vlan_regs[50] = YT921X_VLAN_CTRL_PORTn(1);
 	vlan_regs[60] = YT921X_VLAN_CTRL_PORTn(2);
+	priv->vlan_fid_mode = YT921X_VLAN_FID_MODE_IVL;
+	priv->vlan_svl_fid = 13;
+	for (static_type = 0; static_type <= 3; static_type++) {
+		if (static_type == 1)
+			continue;
+		CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 7) == -EBUSY);
+	}
+	static_type = -1;
+	priv->svl_entries = true;
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 7) == -EBUSY);
+	priv->svl_entries = false;
+
 	read_fail_vid = 55;
 	read_fail_err = -ETIMEDOUT;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == -ETIMEDOUT);
+	write_count = 0;
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 7) == -ETIMEDOUT);
+	CHECK(write_count == 0);
+	CHECK(vlan_regs[50] == YT921X_VLAN_CTRL_PORTn(1));
 	CHECK(vlan_regs[60] == YT921X_VLAN_CTRL_PORTn(2));
 	read_fail_vid = -1;
-
-	write_fail_vid = 50;
+	write_partial = true;
+	write_fail_vid = 60;
 	write_fail_err = -EACCES;
-	CHECK(yt921x_proc_apply_vlan_fid_mode(priv) == -EACCES);
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 7) == -EACCES);
+	CHECK(vlan_regs[50] == YT921X_VLAN_CTRL_PORTn(1));
+	CHECK(vlan_regs[60] == YT921X_VLAN_CTRL_PORTn(2));
+	CHECK(!faults && !priv->vlan_fid_mode && priv->vlan_svl_fid == 13);
+	flush_error = -ETIMEDOUT;
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 1, 7) == -ETIMEDOUT);
+	CHECK(vlan_regs[50] == YT921X_VLAN_CTRL_PORTn(1));
+	CHECK(vlan_regs[60] == YT921X_VLAN_CTRL_PORTn(2));
+	CHECK(!faults && !priv->vlan_fid_mode && priv->vlan_svl_fid == 13);
+
+	priv->qinq = true;
+	vlan_regs[3072] = YT921X_VLAN_CTRL_PORTn(0) | YT921X_VLAN_CTRL_FID(3104);
+	CHECK(!yt921x_proc_apply_vlan_fid_mode(priv, 1, 7));
+	CHECK(priv->vlan_fid_mode && priv->vlan_svl_fid == 7);
+	CHECK(FIELD_GET(YT921X_VLAN_CTRL_FID_M, vlan_regs[3072]) == 3104);
+	write_partial = false;
+	write_fail_vid = 60;
+	CHECK(yt921x_proc_apply_vlan_fid_mode(priv, 0, 0) == -EACCES);
+	CHECK(faults == 15 && priv->vlan_fid_mode && priv->vlan_svl_fid == 7);
 }
 
 int main(void)

@@ -59,6 +59,10 @@ preamble = r'''
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdlib.h>
+#define kvcalloc(n,s,g) calloc(n,s)
+#define kvfree(p) free(p)
+#define yt921x_fdb_check_fid_change(p) 0
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -824,22 +828,18 @@ int main(void) {
   u64 native0 = vlan(3072), native1 = vlan(3073), native3 = vlan(3075);
   u64 flags = YT921X_VLAN_CTRL_FID_M | YT921X_VLAN_CTRL_SVL_EN;
   u64 customer = vlan(35), standalone_root = vlan(3074);
-  priv.vlan_fid_mode = YT921X_VLAN_FID_MODE_SVL;
-  priv.vlan_svl_fid = 7;
-  assert(!yt921x_proc_apply_vlan_fid_mode(&priv));
+  assert(yt921x_proc_apply_vlan_fid_mode(&priv,1,3104)==-EINVAL);
+  assert(!yt921x_proc_apply_vlan_fid_mode(&priv,1,7));
   assert(vlan(3072)==native0 && vlan(3073)==native1 && vlan(3075)==native3);
   assert(vlan(3074)==((standalone_root & ~flags) | YT921X_VLAN_CTRL_FID(7) | YT921X_VLAN_CTRL_SVL_EN));
   assert(vlan(35)==((customer & ~flags) | YT921X_VLAN_CTRL_FID(7) | YT921X_VLAN_CTRL_SVL_EN));
-  priv.vlan_fid_mode = 0;
-  assert(!yt921x_proc_apply_vlan_fid_mode(&priv));
+  assert(!yt921x_proc_apply_vlan_fid_mode(&priv,0,0));
   assert(vlan(3072)==native0 && vlan(3073)==native1 && vlan(3075)==native3);
   assert(vlan(3074)==standalone_root && vlan(35)==customer);
 
   reset();
   assert(!yt921x_vlan_add(&priv,2,35,false));
-  priv.vlan_fid_mode = YT921X_VLAN_FID_MODE_SVL;
-  priv.vlan_svl_fid = 7;
-  assert(!yt921x_proc_apply_vlan_fid_mode(&priv));
+  assert(!yt921x_proc_apply_vlan_fid_mode(&priv,1,7));
   assert(root_fid(35)==7 && (vlan(35)&YT921X_VLAN_CTRL_SVL_EN));
   puts("PASS: debugfs SVL/IVL transitions preserve native QinQ bridge FIDs");
  }
@@ -889,7 +889,7 @@ with tempfile.TemporaryDirectory(prefix='yt921x-transport-') as temporary:
     executable=directory/'transport-test'
     subprocess.run(['cc','-std=gnu11','-O1','-g','-fsanitize=address,undefined',str(source),'-o',str(executable)],check=True)
     # LeakSanitizer cannot run under the traced execution sandbox. This
-    # harness uses no heap allocation; retain ASan and UBSan checking.
+    # keeps address and undefined behavior checks enabled.
     environment = dict(os.environ)
     environment['ASAN_OPTIONS'] = environment.get('ASAN_OPTIONS', '') + ':detect_leaks=0'
     subprocess.run([str(executable)], check=True, env=environment)
