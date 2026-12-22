@@ -846,7 +846,13 @@ yt921x_fdb_add(struct yt921x_priv *priv, const unsigned char *addr, u16 vid,
 	if (res)
 		return res;
 
-	return yt921x_fdb_wait(priv, &val);
+	res = yt921x_fdb_wait(priv, &val);
+	if (res)
+		return res;
+	if (val & YT921X_FDB_RESULT_FAILED)
+		return val & YT921X_FDB_RESULT_NOTFOUND ? -ENOSPC : -EIO;
+
+	return 0;
 }
 
 static int
@@ -920,7 +926,13 @@ yt921x_fdb_join(struct yt921x_priv *priv, const unsigned char *addr, u16 vid,
 
 	ctrl1 = val1 & ~YT921X_FDB_IO1_STATUS_M;
 	ctrl1 |= YT921X_FDB_IO1_STATUS_STATIC;
-	ctrl2 = val2 | YT921X_FDB_IO2_EGR_PORTS(ports_mask);
+	/* A bridge MAC move may arrive as ADD alone. Only multicast
+	 * memberships and independently installed CPU copies accumulate.
+	 */
+	ctrl2 = val2;
+	if (!is_multicast_ether_addr(addr) && (ports_mask & ~priv->cpu_ports_mask))
+		ctrl2 &= ~YT921X_FDB_IO2_EGR_PORTS(~priv->cpu_ports_mask);
+	ctrl2 |= YT921X_FDB_IO2_EGR_PORTS(ports_mask);
 	if (ctrl1 == val1 && ctrl2 == val2)
 		return 0;
 

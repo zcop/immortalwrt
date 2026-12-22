@@ -51,6 +51,7 @@ DEFINES = (
     "YT921X_FDB_OP_OP_DEL",
     "YT921X_FDB_OP_OP_GET_ONE",
     "YT921X_FDB_OP_START",
+    "YT921X_FDB_RESULT_FAILED",
     "YT921X_FDB_RESULT_DONE",
     "YT921X_FDB_RESULT_NOTFOUND",
     "YT921X_FDB_RESULT_INDEX_M",
@@ -104,8 +105,9 @@ _Static_assert(YT921X_FDB_NUM == 4096, "FDB index space must stay 4096");
 
 IO_MODEL = r"""
 struct yt921x_priv {
-	int unused;
+	u16 cpu_ports_mask;
 };
+#define is_multicast_ether_addr(addr) ((addr)[0] & 1)
 
 #define FDB_TEST_INDEX 7U
 #define FDB_NO_FAULT 0xffffffffU
@@ -135,6 +137,7 @@ struct fdb_test_io {
 	unsigned int deletes;
 	u32 fail_read;
 	u32 fail_write;
+	bool full;
 	bool fault_taken;
 	unsigned int accesses_after_fault;
 	unsigned int commands_after_fault;
@@ -189,6 +192,10 @@ static void model_op(u32 val)
 	io.last_op = val;
 
 	if (omode == YT921X_FDB_OP_OP_ADD) {
+		if (!indexed && io.full) {
+			io.result = 0xd000;
+			return;
+		}
 		index = indexed ? FIELD_GET(YT921X_FDB_OP_INDEX_M, val) :
 				  FDB_TEST_INDEX;
 		if (indexed) {
@@ -607,8 +614,36 @@ static void test_write_faults(void)
 	}
 }
 
+static void test_move_and_capacity(void)
+{
+	const u8 addr[6] = { 2, 0, 0, 0, 0, 1 };
+	struct yt921x_priv p = { .cpu_ports_mask = BIT(4) | BIT(8) };
+
+	fdb_test_reset();
+	io.full = true;
+	check_int("full UC", yt921x_fdb_join(&p, addr, 7, BIT(0)), -ENOSPC);
+	check_int("full MC", yt921x_fdb_join(&p, mcast_mac, 7, BIT(0)), -ENOSPC);
+	check_int("no row", io.entry.valid, 0);
+	io.full = false;
+	check_int("new", yt921x_fdb_join(&p, addr, 7, BIT(0)), 0);
+	check_int("move", yt921x_fdb_join(&p, addr, 7, BIT(2)), 0);
+	check_int("moved mask", io.entry.in2, 0x100000);
+	check_int("leave", yt921x_fdb_leave(&p, addr, 7, BIT(2)), 0);
+	check_int("no stale row", io.entry.valid, 0);
+	check_int("learn", yt921x_fdb_join(&p, addr, 7, BIT(1)), 0);
+	io.entry.in1 &= ~YT921X_FDB_IO1_STATUS_M;
+	io.entry.in2 |= 3;
+	check_int("promote", yt921x_fdb_join(&p, addr, 7, BIT(0)), 0);
+	check_int("static", io.entry.in1, 0x70070001);
+	check_int("cpu4", yt921x_fdb_join(&p, addr, 7, BIT(4)), 0);
+	check_int("cpu8", yt921x_fdb_join(&p, addr, 7, BIT(8)), 0);
+	check_int("move again", yt921x_fdb_join(&p, addr, 7, BIT(2)), 0);
+	check_int("cpu + control", io.entry.in2, 0x04500003);
+}
+
 int main(void)
 {
+	test_move_and_capacity();
 	test_join_cases();
 	test_read_faults();
 	test_write_faults();
