@@ -1070,36 +1070,109 @@ static u16 yt921x_db_vid(struct yt921x_priv *priv, struct dsa_db db, u16 vid)
 	}
 }
 
+/* SVL merges several Linux VLAN databases into a single hardware key.
+ * Track each VID's membership so a delete cannot remove another owner's
+ * copy. A unicast key still has only one possible user destination.
+ */
+struct yt921x_svl_entry {
+	struct hlist_node node;
+	u8 addr[ETH_ALEN];
+	u16 vid;
+	u16 ports;
+};
+
+static int
+yt921x_svl_update(struct yt921x_priv *priv, const unsigned char *addr, u16 vid,
+		   int port, bool add)
+{
+	struct yt921x_svl_entry *entry, *owner = NULL;
+	u16 fid = yt921x_vlan_fid_for_vid(priv, vid);
+	u16 bit = BIT(port), others = 0;
+	int res;
+
+	hlist_for_each_entry(entry, &priv->svl_entries, node) {
+		if (!ether_addr_equal(entry->addr, addr))
+			continue;
+		if (entry->vid == vid)
+			owner = entry;
+		else
+			others |= entry->ports;
+	}
+
+	if (!add) {
+		if (!owner || !(owner->ports & bit))
+			return 0;
+		if (!(others & bit)) {
+			res = yt921x_fdb_leave(priv, addr, fid, bit);
+			if (res)
+				return res;
+		}
+		owner->ports &= ~bit;
+		if (!owner->ports) {
+			hlist_del(&owner->node);
+			devm_kfree(yt921x_dev(priv), owner);
+		}
+		return 0;
+	}
+
+	if (!is_multicast_ether_addr(addr) && !(bit & priv->cpu_ports_mask) &&
+	    (others & ~(priv->cpu_ports_mask | bit)))
+		return -EOPNOTSUPP;
+
+	if (!owner) {
+		owner = devm_kzalloc(yt921x_dev(priv), sizeof(*owner), GFP_KERNEL);
+		if (!owner)
+			return -ENOMEM;
+		ether_addr_copy(owner->addr, addr);
+		owner->vid = vid;
+	}
+	res = yt921x_fdb_join(priv, addr, fid, bit);
+	if (res) {
+		if (!owner->ports)
+			devm_kfree(yt921x_dev(priv), owner);
+		return res;
+	}
+	if (!owner->ports)
+		hlist_add_head(&owner->node, &priv->svl_entries);
+	if (!is_multicast_ether_addr(addr) && !(bit & priv->cpu_ports_mask))
+		owner->ports &= priv->cpu_ports_mask;
+	owner->ports |= bit;
+	return 0;
+}
+
+static int
+yt921x_db_update(struct yt921x_priv *priv, int port, struct dsa_db db,
+		  const unsigned char *addr, u16 vid, bool add)
+{
+	u16 domain = yt921x_db_vid(priv, db, vid);
+	/* Native QinQ uses the bridge FID directly for an unaware DB. */
+	bool native = priv->qinq && !vid && db.type == DSA_DB_BRIDGE;
+	int res;
+
+	mutex_lock(&priv->reg_lock);
+	if (!native && domain && domain < YT921X_VID_UNAWARE &&
+	    priv->vlan_fid_mode == YT921X_VLAN_FID_MODE_SVL)
+		res = yt921x_svl_update(priv, addr, domain, port, add);
+	else if (add)
+		res = yt921x_fdb_join(priv, addr, domain, BIT(port));
+	else
+		res = yt921x_fdb_leave(priv, addr, domain, BIT(port));
+	mutex_unlock(&priv->reg_lock);
+	return res;
+}
+
 int
 yt921x_dsa_port_fdb_del(struct dsa_switch *ds, int port,
 			const unsigned char *addr, u16 vid, struct dsa_db db)
 {
-	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	int res;
-
-	vid = yt921x_db_vid(priv, db, vid);
-
-	mutex_lock(&priv->reg_lock);
-	res = yt921x_fdb_leave(priv, addr, vid, BIT(port));
-	mutex_unlock(&priv->reg_lock);
-
-	return res;
+	return yt921x_db_update(yt921x_to_priv(ds), port, db, addr, vid, false);
 }
 
 int
 yt921x_dsa_port_fdb_add(struct dsa_switch *ds, int port,
 			const unsigned char *addr, u16 vid, struct dsa_db db)
 {
-	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	int res;
-
-	vid = yt921x_db_vid(priv, db, vid);
-
-	mutex_lock(&priv->reg_lock);
-	res = yt921x_fdb_join(priv, addr, vid, BIT(port));
-	mutex_unlock(&priv->reg_lock);
-
-	return res;
+	return yt921x_db_update(yt921x_to_priv(ds), port, db, addr, vid, true);
 }
 
 static u16 yt921x_mdb_resolve_vid(struct yt921x_priv *priv, int port, u16 vid)
@@ -1128,20 +1201,9 @@ yt921x_dsa_port_mdb_del(struct dsa_switch *ds, int port,
 			struct dsa_db db)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	struct device *dev = yt921x_dev(priv);
-	const unsigned char *addr = mdb->addr;
-	u16 vid = yt921x_db_vid(priv, db,
-			yt921x_mdb_resolve_vid(priv, port, mdb->vid));
-	int res;
+	u16 vid = yt921x_mdb_resolve_vid(priv, port, mdb->vid);
 
-	mutex_lock(&priv->reg_lock);
-	res = yt921x_fdb_leave(priv, addr, vid, BIT(port));
-	mutex_unlock(&priv->reg_lock);
-
-	dev_dbg(dev, "mdb del: grp=%pM vid=%u (orig %u) port=%d res=%d\n",
-		addr, vid, mdb->vid, port, res);
-
-	return res;
+	return yt921x_db_update(priv, port, db, mdb->addr, vid, false);
 }
 
 int
@@ -1150,23 +1212,9 @@ yt921x_dsa_port_mdb_add(struct dsa_switch *ds, int port,
 			struct dsa_db db)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	struct device *dev = yt921x_dev(priv);
-	const unsigned char *addr = mdb->addr;
-	u16 vid = yt921x_db_vid(priv, db,
-			yt921x_mdb_resolve_vid(priv, port, mdb->vid));
-	int res;
+	u16 vid = yt921x_mdb_resolve_vid(priv, port, mdb->vid);
 
-	/* Bridge core rejects static MDB programming when multicast snooping
-	 * is disabled; userspace must enable bridge multicast_snooping first.
-	 */
-	mutex_lock(&priv->reg_lock);
-	res = yt921x_fdb_join(priv, addr, vid, BIT(port));
-	mutex_unlock(&priv->reg_lock);
-
-	dev_dbg(dev, "mdb add: grp=%pM vid=%u (orig %u) port=%d res=%d\n",
-		addr, vid, mdb->vid, port, res);
-
-	return res;
+	return yt921x_db_update(priv, port, db, mdb->addr, vid, true);
 }
 
 int

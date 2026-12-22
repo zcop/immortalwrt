@@ -1498,6 +1498,7 @@ struct yt921x_priv {
 	u64 policer_pps[YT921X_PORT_NUM];
 	u64 policer_burst_pkt[YT921X_PORT_NUM];
 	u32 policer_mtu[YT921X_PORT_NUM];
+	struct hlist_head svl_entries;
 	u8 vlan_fid_mode;
 	u16 vlan_svl_fid;
 	bool devlink_params_registered;

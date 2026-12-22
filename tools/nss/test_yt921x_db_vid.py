@@ -15,6 +15,33 @@ PREAMBLE = r'''
 #include <stdbool.h>
 #include <stdio.h>
 #include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+#define ETH_ALEN 6
+#define YT921X_VLAN_FID_MODE_SVL 1
+typedef unsigned char u8;
+struct hlist_node {struct hlist_node *next, **prev;};
+struct hlist_head {struct hlist_node *first;};
+static void hlist_add_head(struct hlist_node *n,struct hlist_head *h) {
+ n->next=h->first; n->prev=&h->first; h->first=n;
+ if(n->next)n->next->prev=&n->next;
+}
+static void hlist_del(struct hlist_node *n) {
+ *n->prev=n->next;
+ if(n->next)n->next->prev=n->prev;
+}
+#define hlist_for_each_entry(e,h,f) for(struct hlist_node *n=(h)->first; \
+ n && ((e)=(void *)((char *)n - offsetof(__typeof__(*(e)),f))); n=n->next)
+#define devm_kzalloc(d,s,g) calloc(1,s)
+#define devm_kfree(d,p) free(p)
+#define ether_addr_equal(x,y) (!memcmp(x,y,ETH_ALEN))
+#define ether_addr_copy(x,y) memcpy(x,y,ETH_ALEN)
+#define is_multicast_ether_addr(x) ((x)[0]&1)
+#define dsa_to_port(ds,p) (&(ds)->ports[p])
+#define dsa_port_bridge_dev_get(dp) ((dp)->bridge ? (dp)->bridge->dev : NULL)
+#define br_vlan_get_pvid(d,p) (*(p)=35,0)
+struct switchdev_obj_port_mdb {unsigned char addr[6];unsigned short vid;};
 typedef unsigned short u16;
 typedef unsigned int u32;
 #define BIT(n) (1U << (n))
@@ -22,7 +49,8 @@ struct net_device { bool filtering; };
 struct dsa_bridge { struct net_device *dev; unsigned int num; };
 struct dsa_port { int index; bool user, filtering; struct dsa_bridge *bridge; };
 struct dsa_switch { struct dsa_port ports[12]; void *priv; };
-struct yt921x_priv { struct dsa_switch ds; bool tag_8021q; int reg_lock; };
+struct yt921x_priv { struct dsa_switch ds; bool tag_8021q,qinq; int reg_lock;
+ struct hlist_head svl_entries; u16 cpu_ports_mask, vlan_svl_fid; u8 vlan_fid_mode; };
 enum dsa_db_type { DSA_DB_PORT, DSA_DB_LAG, DSA_DB_BRIDGE };
 struct dsa_db { enum dsa_db_type type; const struct dsa_port *dp; struct dsa_bridge bridge; };
 #define dsa_switch_for_each_user_port(dp, ds) \
@@ -58,7 +86,9 @@ static void check(struct yt921x_priv *p, struct dsa_db db, u16 input, u16 want) 
   assert(calls==2 && actual_vid==want && actual_ports==BIT(ports[i]) && !depth);
   error_code=-EIO;
   assert(yt921x_dsa_port_fdb_add(&p->ds,ports[i],mac,input,db)==-EIO && !depth);
-  assert(yt921x_dsa_port_fdb_del(&p->ds,ports[i],mac,input,db)==-EIO && !depth);
+  int res=yt921x_dsa_port_fdb_del(&p->ds,ports[i],mac,input,db);
+  bool shared=p->vlan_fid_mode && want==p->vlan_svl_fid;
+  assert(res==(shared ? 0 : -EIO) && !depth); /* failed add creates no SVL owner */
  }
 }
 int main(void) {
@@ -94,7 +124,30 @@ int main(void) {
  for(int tag=0;tag<2;tag++) {
   p.tag_8021q=tag; db=(struct dsa_db){.type=DSA_DB_LAG}; check(&p,db,0,0);
  }
- puts("PASS: yt921x FDB database domains and symmetric add/delete");
+ p.vlan_fid_mode=YT921X_VLAN_FID_MODE_SVL;p.vlan_svl_fid=7;
+ p.cpu_ports_mask=BIT(4)|BIT(8);p.qinq=p.tag_8021q=false;
+ db=(struct dsa_db){.type=DSA_DB_BRIDGE,.bridge={.dev=&b,.num=2}};
+ check(&p,db,35,7);check(&p,db,105,7);check(&p,db,0,0);check(&p,db,4095,4095);
+ p.qinq=p.tag_8021q=true;
+ check(&p,db,0,3104);check(&p,db,35,7);
+ error_code=0; calls=0;
+ assert(!yt921x_dsa_port_fdb_add(&p.ds,0,mac,35,db));
+ assert(yt921x_dsa_port_fdb_add(&p.ds,1,mac,55,db)==-EOPNOTSUPP);
+ assert(!yt921x_dsa_port_fdb_add(&p.ds,0,mac,55,db));
+ assert(!yt921x_dsa_port_fdb_del(&p.ds,0,mac,35,db) && calls==2);
+ assert(!yt921x_dsa_port_fdb_del(&p.ds,0,mac,55,db) && calls==3);
+ struct switchdev_obj_port_mdb m={.addr={1,0,94,0,1,2},.vid=35};
+ assert(!yt921x_dsa_port_mdb_add(&p.ds,1,&m,db) && actual_vid==7);
+ m.vid=55;
+ assert(!yt921x_dsa_port_mdb_add(&p.ds,1,&m,db) && actual_vid==7);
+ assert(!yt921x_dsa_port_mdb_add(&p.ds,2,&m,db) && actual_vid==7);
+ assert(!yt921x_dsa_port_mdb_del(&p.ds,1,&m,db) && calls==6);
+ assert(!yt921x_dsa_port_mdb_del(&p.ds,2,&m,db) && calls==7);
+ m.vid=35;error_code=-EIO;
+ assert(yt921x_dsa_port_mdb_del(&p.ds,1,&m,db)==-EIO && p.svl_entries.first);
+ error_code=0;
+ assert(!yt921x_dsa_port_mdb_del(&p.ds,1,&m,db) && !p.svl_entries.first);
+ puts("PASS FDB and MDB database domains, SVL ownership and symmetric add/delete");
  return 0;
 }
 '''
@@ -107,7 +160,11 @@ def main():
  a=p.parse_args();src=a.source.read_text()
  header=(root/'target/linux/generic/files/drivers/net/dsa/yt921x_enhanced.h').read_text()
  code=PREAMBLE+extract_define(header,'YT921X_VID_UNAWARE')+'\n'
- for name in ['yt921x_db_vid','yt921x_dsa_port_fdb_add','yt921x_dsa_port_fdb_del']:code+=extract_function(src,name)+'\n'
+ code+=src[src.index('struct yt921x_svl_entry {'):src.index('static int\nyt921x_svl_update(')]
+ for name in ['yt921x_vlan_fid_for_vid','yt921x_db_vid','yt921x_svl_update','yt921x_db_update',
+              'yt921x_dsa_port_fdb_add','yt921x_dsa_port_fdb_del','yt921x_mdb_resolve_vid',
+              'yt921x_dsa_port_mdb_add','yt921x_dsa_port_mdb_del']:
+  code+=extract_function(src,name)+'\n'
  flags,env=sanitizer_flags(a.sanitize)
  with tempfile.TemporaryDirectory(prefix='yt921x-db-') as td:
   c=Path(td)/'test.c';exe=Path(td)/'test';c.write_text(code+TESTS)
