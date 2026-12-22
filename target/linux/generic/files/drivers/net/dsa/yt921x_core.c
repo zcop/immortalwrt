@@ -45,7 +45,7 @@ const struct yt921x_mib_desc yt921x_mib_descs[] = {
 	YT921X_MIB_DESC(1, 0x58, NULL),	/* TxPause */
 	YT921X_MIB_DESC(1, 0x5c, NULL),	/* TxMulticast */
 
-	YT921X_MIB_DESC(1, 0x60, NULL),	/* TxUnderSizeErr */
+	YT921X_MIB_DESC(1, 0x60, "TxUndersize"),	/* TxUnderSizeErr */
 	YT921X_MIB_DESC(1, 0x64, NULL),	/* TxPktSz64 */
 	YT921X_MIB_DESC(1, 0x68, NULL),	/* TxPktSz65To127 */
 	YT921X_MIB_DESC(1, 0x6c, NULL),	/* TxPktSz128To255 */

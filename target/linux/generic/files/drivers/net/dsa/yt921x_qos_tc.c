@@ -53,8 +53,9 @@ static void yt921x_publish_stats64(struct yt921x_port *pp)
 	u64 tx_fcs_bytes;
 
 	stats->rx_length_errors = mib->rx_undersize_errors +
+				  mib->rx_oversize_errors +
 				  mib->rx_fragment_errors;
-	stats->rx_over_errors = mib->rx_oversize_errors;
+	/* stats->rx_over_errors */
 	stats->rx_crc_errors = mib->rx_crc_errors;
 	stats->rx_frame_errors = mib->rx_alignment_errors;
 	/* stats->rx_fifo_errors */
@@ -62,7 +63,7 @@ static void yt921x_publish_stats64(struct yt921x_port *pp)
 
 	stats->tx_aborted_errors = mib->tx_aborted_errors;
 	/* stats->tx_carrier_errors */
-	stats->tx_fifo_errors = mib->tx_undersize_errors;
+	/* stats->tx_fifo_errors */
 	/* stats->tx_heartbeat_errors */
 	stats->tx_window_errors = mib->tx_late_collisions;
 
@@ -76,10 +77,10 @@ static void yt921x_publish_stats64(struct yt921x_port *pp)
 	stats->tx_bytes = mib->tx_good_bytes;
 	if (stats->tx_bytes >= tx_fcs_bytes)
 		stats->tx_bytes -= tx_fcs_bytes;
-	stats->rx_errors = stats->rx_length_errors + stats->rx_over_errors +
+	stats->rx_errors = stats->rx_length_errors +
 			   stats->rx_crc_errors + stats->rx_frame_errors;
-	stats->tx_errors = stats->tx_aborted_errors + stats->tx_fifo_errors +
-			   stats->tx_window_errors;
+	stats->tx_errors = stats->tx_aborted_errors +
+			   mib->tx_undersize_errors + stats->tx_window_errors;
 	stats->rx_dropped = mib->rx_dropped;
 	/* stats->tx_dropped */
 	stats->multicast = mib->rx_multicast;
@@ -88,6 +89,37 @@ static void yt921x_publish_stats64(struct yt921x_port *pp)
 	spin_lock_irqsave(&pp->stats_lock, flags);
 	pp->stats64 = snapshot;
 	spin_unlock_irqrestore(&pp->stats_lock, flags);
+}
+
+static int yt921x_read_mib64(struct yt921x_priv *priv, u32 reg, u64 *valp)
+{
+	u32 lo;
+	u32 hi;
+	u32 lo2;
+	u32 hi2;
+	int res;
+
+	res = yt921x_reg_read(priv, reg, &lo);
+	if (res)
+		return res;
+	res = yt921x_reg_read(priv, reg + 4, &hi);
+	if (res)
+		return res;
+	res = yt921x_reg_read(priv, reg, &lo2);
+	if (res)
+		return res;
+
+	if (lo2 < lo) {
+		res = yt921x_reg_read(priv, reg + 4, &hi2);
+		if (res)
+			return res;
+		if (hi2 != hi && hi2 != hi + 1)
+			return -EIO;
+		hi = hi2;
+	}
+
+	*valp = ((u64)hi << 32) | lo2;
+	return 0;
 }
 
 /* Read and handle overflow of 32bit MIBs. MIB buffer must be zeroed before. */
@@ -105,23 +137,20 @@ int yt921x_read_mib(struct yt921x_priv *priv, int port)
 		u32 val0;
 		u64 val;
 
-		res = yt921x_reg_read(priv, reg, &val0);
-		if (res)
-			break;
-
 		if (desc->size <= 1) {
 			u64 old_val = *valp;
+
+			res = yt921x_reg_read(priv, reg, &val0);
+			if (res)
+				break;
 
 			val = (old_val & ~(u64)U32_MAX) | val0;
 			if (val < old_val)
 				val += 1ull << 32;
 		} else {
-			u32 val1;
-
-			res = yt921x_reg_read(priv, reg + 4, &val1);
+			res = yt921x_read_mib64(priv, reg, &val);
 			if (res)
 				break;
-			val = ((u64)val1 << 32) | val0;
 		}
 
 		WRITE_ONCE(*valp, val);
@@ -540,7 +569,7 @@ yt921x_dsa_get_rmon_stats(struct dsa_switch *ds, int port,
 
 	rmon_stats->undersize_pkts = mib->rx_undersize_errors;
 	rmon_stats->oversize_pkts = mib->rx_oversize_errors;
-	rmon_stats->fragments = mib->rx_alignment_errors;
+	rmon_stats->fragments = mib->rx_fragment_errors;
 	/* rmon_stats->jabbers */
 
 	rmon_stats->hist[0] = mib->rx_64byte;
