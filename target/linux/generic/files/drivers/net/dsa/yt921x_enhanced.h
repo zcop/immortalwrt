@@ -1371,6 +1371,7 @@ struct yt921x_telemetry {
 struct yt921x_tbf_owner {
 	u32 handle;
 	u32 parent;
+	bool stale;
 };
 
 struct yt921x_port {

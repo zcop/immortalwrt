@@ -34,7 +34,9 @@ typedef uint32_t u32;
 struct ops { const char *id; };
 struct Qdisc { u32 handle; struct ops *ops; };
 struct net_device { struct Qdisc *qdisc; int real_num_tx_queues; };
-struct yt921x_tbf_owner { u32 handle, parent; };
+struct yt921x_tbf_owner { u32 handle, parent; bool stale; };
+#define dev_warn(...) ((void)0)
+#define BIT(i) (1U<<(i))
 struct yt921x_port {
     unsigned mqprio_users;
     u32 ets_handle;
@@ -50,13 +52,13 @@ enum {TC_TBF_REPLACE, TC_TBF_DESTROY, TC_TBF_GRAFT, TC_TBF_STATS};
 struct tc_tbf_qopt_offload { u32 handle, parent, command; };
 #define dsa_to_port(ds,p) (ds)
 static u32 root_handle, queue[8];
-static int error;
+static int error, remove_error;
 #define yt921x_tbf_add(p,n,o) (error ? error : (root_handle=(o)->handle,0))
 #define yt921x_tbf_del(p,n) (root_handle=0,0)
 #define yt921x_qsch_tbf_add(p,n,i,o) (error ? error : (queue[i]=(o)->handle,0))
-#define yt921x_qsch_tbf_del(p,n,i) (queue[i]=0,0)
+#define yt921x_qsch_tbf_del(p,n,i) (remove_error ? remove_error : (queue[i]=0,0))
 """
-for name in ("mqprio_build_prio_qid_map", "qsch_queue_from_parent", "tbf_queue", "setup_tbf"):
+for name in ("mqprio_build_prio_qid_map", "qsch_queue_from_parent", "tbf_queue", "tbf_remove", "ets_prune_tbf", "setup_tbf"):
     code += extract_function(source, "yt921x_" + name) + "\n"
 code += r"""
 int main(void)
@@ -116,6 +118,25 @@ int main(void)
     assert(yt921x_setup_tbf(&p, 0, &a) == -EOPNOTSUPP);
     pp->ets_band_queues[2] = 0x40;
     assert(!yt921x_setup_tbf(&p, 0, &a) && queue[6] == a.handle);
+    assert(!yt921x_ets_prune_tbf(&p,0,sch.handle) && queue[6]==a.handle);
+    pp->ets_band_queues[2]=0x60;
+    assert(!yt921x_ets_prune_tbf(&p,0,sch.handle) && !queue[6]);
+    a.command=TC_TBF_STATS;
+    assert(yt921x_setup_tbf(&p,0,&a)==-EOPNOTSUPP);
+    pp->ets_band_queues[2]=0x20;
+    a.command=TC_TBF_REPLACE;
+    assert(!yt921x_setup_tbf(&p,0,&a) && queue[5]==a.handle);
+    error=-EOPNOTSUPP;remove_error=-EIO;
+    assert(yt921x_setup_tbf(&p,0,&a)==-EOPNOTSUPP);
+    a.command=TC_TBF_STATS;
+    assert(yt921x_setup_tbf(&p,0,&a)==-EOPNOTSUPP);
+    remove_error=0;
+    a.command=TC_TBF_DESTROY;
+    assert(!yt921x_setup_tbf(&p,0,&a) && !queue[5]);
+    a.parent=TC_H_ROOT;a.command=TC_TBF_REPLACE;error=0;
+    assert(!yt921x_setup_tbf(&p,0,&a) && root_handle==a.handle);
+    error=-ERANGE;
+    assert(yt921x_setup_tbf(&p,0,&a)==-ERANGE && !root_handle);
     return 0;
 }
 """

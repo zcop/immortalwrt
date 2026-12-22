@@ -1999,6 +1999,52 @@ static int yt921x_setup_mqprio(struct yt921x_priv *priv, int port,
 	return 0;
 }
 
+static int yt921x_tbf_remove(struct yt921x_priv *priv, int port,
+			      struct yt921x_tbf_owner *owner, u8 qid)
+{
+	int res;
+
+	res = owner->parent == TC_H_ROOT ? yt921x_tbf_del(priv, port) :
+					   yt921x_qsch_tbf_del(priv, port, qid);
+	if (res) {
+		/* Retain the identity for a later destroy, but stop claiming
+		 * this shaper matches the current software configuration.
+		 */
+		owner->stale = true;
+		dev_warn(yt921x_dev(priv), "Failed to disable TBF %#x on port %d: %d\n",
+			 owner->handle, port, res);
+	} else {
+		*owner = (struct yt921x_tbf_owner){};
+	}
+	return res;
+}
+
+static int yt921x_ets_prune_tbf(struct yt921x_priv *priv, int port, u32 handle)
+{
+	struct yt921x_port *pp = &priv->ports[port];
+	int err = 0;
+
+	/* An in-place ETS change can move or split a band without sending
+	 * a REPLACE for its TBF child. Let software shape such children.
+	 */
+	for (u8 qid = 0; qid < ARRAY_SIZE(pp->queue_tbf); qid++) {
+		struct yt921x_tbf_owner *owner = &pp->queue_tbf[qid];
+		u8 band;
+		int res;
+
+		if (!owner->handle || TC_H_MAJ(owner->parent) != handle)
+			continue;
+		if (pp->ets_handle == handle &&
+		    !yt921x_qsch_queue_from_parent(owner->parent, &band) &&
+		    pp->ets_band_queues[band] == BIT(qid))
+			continue;
+		res = yt921x_tbf_remove(priv, port, owner, qid);
+		if (res)
+			err = res;
+	}
+	return err;
+}
+
 static int yt921x_setup_ets(struct yt921x_priv *priv, int port,
 			    struct tc_ets_qopt_offload *ets)
 {
@@ -2011,7 +2057,7 @@ static int yt921x_setup_ets(struct yt921x_priv *priv, int port,
 
 	res = yt921x_ets_validate(ets);
 	if (res)
-		return res;
+		goto failed;
 	if (ets->command != TC_ETS_REPLACE && ets->handle != pp->ets_handle)
 		return ets->command == TC_ETS_DESTROY ? 0 : -EOPNOTSUPP;
 
@@ -2030,22 +2076,38 @@ static int yt921x_setup_ets(struct yt921x_priv *priv, int port,
 		}
 		if (!res)
 			res = yt921x_ets_apply(priv, port, &ets->replace_params);
-		if (!res)
-			pp->ets_handle = ets->handle;
-		else if (pp->mqprio_users)
-			yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
-		return res;
+		if (res) {
+			if (pp->mqprio_users)
+				yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
+			goto failed;
+		}
+		pp->ets_handle = ets->handle;
+		return yt921x_ets_prune_tbf(priv, port, ets->handle);
 	case TC_ETS_DESTROY:
 		res = yt921x_ets_destroy(priv, port);
-		if (!res)
-			pp->ets_handle = 0;
-		return res;
+		if (res)
+			return res;
+		pp->ets_handle = 0;
+		return yt921x_ets_prune_tbf(priv, port, ets->handle);
 	case TC_ETS_STATS:
 	case TC_ETS_GRAFT:
 		return 0;
 	default:
 		return -EOPNOTSUPP;
 	}
+
+failed:
+	/* sch_ets keeps its new software parameters even when offload
+	 * fails. A different replacement handle still owns its own teardown.
+	 */
+	if (ets->command == TC_ETS_REPLACE && ets->parent == TC_H_ROOT &&
+	    ets->handle && ets->handle == pp->ets_handle) {
+		pp->ets_handle = 0;
+		yt921x_ets_prune_tbf(priv, port, ets->handle);
+		if (yt921x_ets_destroy(priv, port))
+			dev_warn(yt921x_dev(priv), "Failed to reset ETS on port %d\n", port);
+	}
+	return res;
 }
 
 static int yt921x_tbf_queue(struct yt921x_port *pp, struct net_device *dev,
@@ -2103,6 +2165,10 @@ static int yt921x_setup_tbf(struct yt921x_priv *priv, int port,
 		if (!res) {
 			owner->handle = qopt->handle;
 			owner->parent = qopt->parent;
+			owner->stale = false;
+		} else if (owner->handle == qopt->handle && owner->parent == qopt->parent) {
+			/* sch_tbf has already accepted the software change. */
+			yt921x_tbf_remove(priv, port, owner, qid);
 		}
 		return res;
 	}
@@ -2119,14 +2185,10 @@ static int yt921x_setup_tbf(struct yt921x_priv *priv, int port,
 		return qopt->command == TC_TBF_DESTROY ? 0 : -EOPNOTSUPP;
 	switch (qopt->command) {
 	case TC_TBF_DESTROY:
-		res = root ? yt921x_tbf_del(priv, port) :
-			     yt921x_qsch_tbf_del(priv, port, qid);
-		if (!res)
-			*owner = (struct yt921x_tbf_owner){};
-		return res;
+		return yt921x_tbf_remove(priv, port, owner, qid);
 	case TC_TBF_GRAFT:
 	case TC_TBF_STATS:
-		return 0;
+		return owner->stale ? -EOPNOTSUPP : 0;
 	default:
 		return -EOPNOTSUPP;
 	}
