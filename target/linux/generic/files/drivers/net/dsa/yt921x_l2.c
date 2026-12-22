@@ -1783,14 +1783,11 @@ static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv)
 	struct dsa_switch *ds = &priv->ds;
 	struct dsa_port *dp;
 	u32 router_mask;
-	u32 user_mask;
 	int res;
 
 	router_mask = priv->cpu_ports_mask & YT921X_MCAST_STATIC_ROUTER_PORT_M;
-	user_mask = 0;
 
 	dsa_switch_for_each_user_port(dp, ds) {
-		user_mask |= BIT(dp->index);
 		if (priv->ports[dp->index].mrouter &&
 		    dsa_port_bridge_dev_get(dp))
 			router_mask |= BIT(dp->index);
@@ -1802,19 +1799,10 @@ static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv)
 	if (res)
 		return res;
 
-	res = yt921x_reg_update_bits(priv, YT921X_MCAST_DYNAMIC_ROUTER_PORT,
-				     YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW_M,
-				     YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW(router_mask));
-	if (res)
-		return res;
-
-	/* Keep unknown multicast punt anchored on p10 by default.
-	 * Hardware polarity for user ports is drop-mask style: set bit => block.
-	 * So router ports must have their user bit cleared.
+	/* Dynamic learning is independent devlink policy. The bridge owns
+	 * static routers and their exceptions to unknown multicast flooding.
 	 */
-	return yt921x_reg_update_bits(priv, YT921X_FILTER_UNK_MCAST,
-				      user_mask | priv->cpu_ports_mask | BIT(10),
-				      ((~router_mask) & (user_mask | priv->cpu_ports_mask)) | BIT(10));
+	return yt921x_refresh_flood_masks_locked(priv);
 }
 
 static int
@@ -1822,7 +1810,6 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		    struct switchdev_brport_flags flags)
 {
 	struct yt921x_port *pp = &priv->ports[port];
-	bool refresh_mcast_policy;
 	bool do_flush;
 	u32 mask;
 	int res;
@@ -1845,12 +1832,6 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 			if (res)
 				return res;
 		}
-	}
-
-	refresh_mcast_policy = false;
-	if (flags.mask & BR_MULTICAST_FAST_LEAVE) {
-		pp->mcast_fast_leave = flags.val & BR_MULTICAST_FAST_LEAVE;
-		refresh_mcast_policy = true;
 	}
 
 	do_flush = false;
@@ -1879,25 +1860,6 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 			if (res)
 				return res;
 		}
-	}
-
-	if (refresh_mcast_policy) {
-		struct dsa_switch *ds = &priv->ds;
-		struct dsa_port *dp;
-		u32 fast_leave = 0;
-
-		dsa_switch_for_each_user_port(dp, ds) {
-			if (priv->ports[dp->index].mcast_fast_leave) {
-				fast_leave = YT921X_MCAST_FWD_POLICY_FAST_LEAVE;
-				break;
-			}
-		}
-
-		res = yt921x_reg_update_bits(priv, YT921X_MCAST_FWD_POLICY,
-					     YT921X_MCAST_FWD_POLICY_FAST_LEAVE,
-					     fast_leave);
-		if (res)
-			return res;
 	}
 
 	if (flags.mask & (BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)) {
@@ -1935,7 +1897,7 @@ yt921x_dsa_port_pre_bridge_flags(struct dsa_switch *ds, int port,
 
 	if (flags.mask & ~(BR_HAIRPIN_MODE | BR_LEARNING |
 			   BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD |
-			   BR_MULTICAST_FAST_LEAVE | BR_ISOLATED))
+			   BR_ISOLATED))
 		return -EINVAL;
 	return 0;
 }
@@ -1973,8 +1935,11 @@ int yt921x_dsa_port_mrouter(struct dsa_switch *ds, int port, bool mrouter)
 	old_mrouter = priv->ports[port].mrouter;
 	priv->ports[port].mrouter = mrouter;
 	res = yt921x_sync_mrouter_masks_locked(priv);
-	if (res)
+	if (res) {
 		priv->ports[port].mrouter = old_mrouter;
+		if (yt921x_sync_mrouter_masks_locked(priv))
+			dev_err(yt921x_dev(priv), "Failed to restore router policy\n");
+	}
 	mutex_unlock(&priv->reg_lock);
 
 	return res;
@@ -2009,8 +1974,6 @@ yt921x_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 	 */
 	if (!res && priv->tag_8021q)
 		res = yt921x_isolate(priv, port);
-	if (!res)
-		res = yt921x_refresh_flood_masks_locked(priv);
 	if (!res) {
 		priv->ports[port].mrouter = false;
 		res = yt921x_sync_mrouter_masks_locked(priv);

@@ -1375,7 +1375,6 @@ struct yt921x_port {
 	bool ucast_flood;
 	bool mcast_flood;
 	bool bcast_flood;
-	bool mcast_fast_leave;
 	bool mrouter;
 	bool port_up;
 

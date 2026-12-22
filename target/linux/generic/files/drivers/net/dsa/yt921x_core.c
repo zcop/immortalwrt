@@ -671,7 +671,7 @@ static int yt921x_mcast_dynamic_routerport_allow_mask_set_locked(
 		return -EINVAL;
 
 	return yt921x_reg_update_bits(priv, YT921X_MCAST_DYNAMIC_ROUTER_PORT,
-				      YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW_M,
+				      YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW(allowed_mask),
 				      YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW(req_mask));
 }
 

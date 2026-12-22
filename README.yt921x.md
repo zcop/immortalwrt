@@ -102,7 +102,7 @@ Board-specific validation note:
 - ACL rule engine with multi-slice extension model - DONE
 - ACL advanced datasheet parity beyond current mapped shapes - TODO
 - IGMP/MLD snooping core - DONE
-- IGMP/MLD fast-leave - DONE
+- IGMP/MLD fast-leave - DONE through bridge MDB updates. Linux handles per-port fast leave and the switch has a global control.
 - IGMP/MLD router-port policy parity (unknown multicast data path) - DONE
 - IGMP/MLD router-port policy parity (IGMP/MLD control frames) - DONE (resolved via Linux bridge snooping/control-plane architecture; `temp offload` verified)
 - Mirror feature families (port-based and flow-based) - DONE
@@ -158,7 +158,7 @@ Board-specific validation note:
 
 ### L2 Bridge and Forwarding
 - Bridge join/leave
-- Bridge flags (`learning`, mcast/bcast flood, fast-leave, hairpin, isolation) with strict pre-checks
+- Bridge flags (`learning`, mcast/bcast flood, hairpin, isolation) with strict pre-checks
 - STP/MST (`port_stp_state_set`, `port_mst_state_set`, `vlan_msti_set`)
 - VLAN filtering/add/del
 - FDB add/del/dump, fast age, ageing time
@@ -297,7 +297,7 @@ port and queue counts use the same hardware as standard DSA.
   IP MTU 1500. For customer S+C through the CPU, use the
   [standard DSA profile](docs/cr881x/standard-dsa-qinq-fallback.md).
 - VLAN-unaware bridges use private SVID lookup with a shared bridge FID.
-  Learning, port isolation, known multicast replication, IGMP/MLD fast leave
+  Learning, port isolation, known multicast replication, bridge-managed IGMP/MLD fast leave
   and router-port forwarding work in that configuration.
 - CIST blocking and per-VLAN MST blocking stop switched traffic. The driver
   also maps the Linux `disabled` state to hardware discard so a live link
