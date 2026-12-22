@@ -1631,14 +1631,90 @@ static const struct devlink_param yt921x_devlink_params[] = {
 #endif
 };
 
+static u64 yt921x_acl_occupancy(void *ctx)
+{
+	struct yt921x_priv *priv = ctx;
+	unsigned int used = 0;
+
+	mutex_lock(&priv->reg_lock);
+	for (int i = 0; i < YT921X_ACL_BLK_NUM; i++) {
+		/* Entire reserved blocks are unavailable to flower. */
+		if ((priv->qinq && i == YT921X_QINQ_ACL_BLOCK) ||
+		    yt921x_qinq_mc_owns_block(priv, i))
+			used += YT921X_ACL_ENT_PER_BLK;
+		else
+			used += priv->acl.useds[i];
+	}
+	mutex_unlock(&priv->reg_lock);
+
+	return used;
+}
+
+static u64 yt921x_meter_occupancy(void *ctx)
+{
+	struct yt921x_priv *priv = ctx;
+	unsigned int used;
+
+	mutex_lock(&priv->reg_lock);
+	/* Includes the permanent drop meter. Port policers have a separate bank. */
+	used = bitmap_weight(priv->acl_meter_map, YT921X_METER_NUM);
+	mutex_unlock(&priv->reg_lock);
+	return used;
+}
+
+static u64 yt921x_flowstat_occupancy(void *ctx)
+{
+	struct yt921x_priv *priv = ctx;
+	unsigned int used;
+
+	mutex_lock(&priv->reg_lock);
+	used = bitmap_weight(priv->acl_flow_stats_map, YT921X_FLOWSTAT_NUM);
+	mutex_unlock(&priv->reg_lock);
+	return used;
+}
+
+static const struct {
+	const char *name;
+	unsigned int size;
+	devlink_resource_occ_get_t *occupancy;
+} yt921x_resources[] = {
+	{ "ACL", YT921X_ACL_NUM, yt921x_acl_occupancy },
+	{ "meters", YT921X_METER_NUM, yt921x_meter_occupancy },
+	{ "flowstats", YT921X_FLOWSTAT_NUM, yt921x_flowstat_occupancy },
+};
+
 int yt921x_devlink_params_register(struct dsa_switch *ds)
 {
-	return dsa_devlink_params_register(ds, yt921x_devlink_params,
-					   ARRAY_SIZE(yt921x_devlink_params));
+	struct devlink_resource_size_params params;
+	int res;
+
+	for (int i = 0; i < ARRAY_SIZE(yt921x_resources); i++) {
+		unsigned int size = yt921x_resources[i].size;
+		u64 id = i + 1;
+
+		devlink_resource_size_params_init(&params, size, size, 1,
+						  DEVLINK_RESOURCE_UNIT_ENTRY);
+		res = dsa_devlink_resource_register(ds, yt921x_resources[i].name,
+						    size, id, DEVLINK_RESOURCE_ID_PARENT_TOP,
+						    &params);
+		if (res)
+			goto err;
+		dsa_devlink_resource_occ_get_register(ds, id, yt921x_resources[i].occupancy,
+						      yt921x_to_priv(ds));
+	}
+
+	res = dsa_devlink_params_register(ds, yt921x_devlink_params,
+					  ARRAY_SIZE(yt921x_devlink_params));
+	if (!res)
+		return 0;
+err:
+	dsa_devlink_resources_unregister(ds);
+	return res;
 }
 
 void yt921x_devlink_params_unregister(struct dsa_switch *ds)
 {
+	dsa_devlink_resources_unregister(ds);
 	dsa_devlink_params_unregister(ds, yt921x_devlink_params,
 				      ARRAY_SIZE(yt921x_devlink_params));
 }

@@ -245,7 +245,18 @@ static const struct phylink_mac_ops yt921x_phylink_mac_ops = {
 	.mac_config	= yt921x_phylink_mac_config,
 };
 
+static int yt921x_devlink_info_get(struct dsa_switch *ds,
+				   struct devlink_info_req *req,
+				   struct netlink_ext_ack *extack)
+{
+	struct yt921x_priv *priv = yt921x_to_priv(ds);
+
+	return devlink_info_version_fixed_put(req, DEVLINK_INFO_VERSION_GENERIC_ASIC_ID,
+					      priv->info->name);
+}
+
 static const struct dsa_switch_ops yt921x_dsa_switch_ops = {
+	.devlink_info_get	= yt921x_devlink_info_get,
 	/* mib */
 	.get_strings		= yt921x_dsa_get_strings,
 	.get_ethtool_stats	= yt921x_dsa_get_ethtool_stats,
