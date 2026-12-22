@@ -35,6 +35,8 @@ struct yt921x_qinq_mc {
 	struct yt921x_mc_rule ready[YT921X_MC_GROUPS];
 	/* Verified hardware contents, serialized by reg_lock. */
 	struct yt921x_mc_rule rules[YT921X_MC_GROUPS];
+	struct yt921x_mc_rule pruned[YT921X_MC_NUM_PORTS][YT921X_MC_GROUPS];
+	u8 recovering;
 };
 
 static bool yt921x_mc_same_rule(const struct yt921x_mc_rule *a,
@@ -344,7 +346,9 @@ static void yt921x_mc_reconcile(struct work_struct *work)
 {
 	struct yt921x_qinq_mc *mc = container_of(to_delayed_work(work),
 					       struct yt921x_qinq_mc, work);
-	struct yt921x_mc_rule requests[YT921X_MC_GROUPS], rules[YT921X_MC_GROUPS];
+	struct yt921x_mc_rule requests[YT921X_MC_GROUPS * (1 + YT921X_MC_NUM_PORTS)];
+	struct yt921x_mc_rule rules[YT921X_MC_GROUPS];
+	unsigned int n = YT921X_MC_GROUPS;
 	struct yt921x_priv *priv = mc->priv;
 	u32 generation;
 	unsigned int i, j;
@@ -363,15 +367,23 @@ static void yt921x_mc_reconcile(struct work_struct *work)
 		goto unlock;
 	spin_lock_bh(&mc->lock);
 	generation = mc->generation;
-	memcpy(requests, mc->requests, sizeof(requests));
+	memcpy(requests, mc->requests, sizeof(mc->requests));
 	memset(mc->requests, 0, sizeof(mc->requests));
 	spin_unlock_bh(&mc->lock);
 
+	for (i = 0; i < YT921X_MC_NUM_PORTS; i++) {
+		if (!(mc->recovering & BIT(i)))
+			continue;
+		memcpy(&requests[n], mc->pruned[i], sizeof(mc->pruned[i]));
+		n += YT921X_MC_GROUPS;
+		memset(mc->pruned[i], 0, sizeof(mc->pruned[i]));
+	}
+	mc->recovering = 0;
 	memcpy(rules, mc->rules, sizeof(rules));
 	for (i = 0; i < ARRAY_SIZE(rules); i++)
 		if (rules[i].group && !yt921x_mc_resolve(priv, &rules[i]))
 			rules[i] = (struct yt921x_mc_rule){};
-	for (i = 0; i < ARRAY_SIZE(requests); i++) {
+	for (i = 0; i < n; i++) {
 		struct yt921x_mc_rule *req = &requests[i];
 		int free = -1;
 
@@ -440,6 +452,38 @@ void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port)
 		yt921x_mc_commit(mc, rules);
 }
 
+/* RTNL serializes reconciliation with DSA publishing dp->stp_state after
+ * this callback. Retain identities only. Both reduced and withdrawn groups
+ * must be resolved against the live MDB when the port forwards again.
+ */
+void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool forwarding)
+{
+	struct yt921x_qinq_mc *mc = priv->qinq_mc;
+
+	lockdep_assert_held(&priv->reg_lock);
+	if (!mc || port < 0 || port >= YT921X_MC_NUM_PORTS ||
+	    !READ_ONCE(priv->ds.qinq_ipv4_mc_enabled))
+		return;
+
+	if (!forwarding) {
+		mc->recovering &= ~BIT(port);
+		for (int i = 0; i < YT921X_MC_GROUPS; i++) {
+			const struct yt921x_mc_rule *r = &mc->rules[i];
+
+			if (r->ports & BIT(port))
+				mc->pruned[port][i] = (struct yt921x_mc_rule){
+					.group = r->group, .ifindex = r->ifindex,
+				};
+		}
+		yt921x_qinq_mc_prune_port(priv, port);
+		return;
+	}
+
+	mc->recovering |= BIT(port);
+	yt921x_mc_invalidate(mc, 0);
+	mod_delayed_work(system_wq, &mc->work, 0);
+}
+
 void yt921x_qinq_mc_start(struct yt921x_priv *priv)
 {
 	struct yt921x_qinq_mc *mc;
@@ -480,7 +524,9 @@ void yt921x_qinq_mc_stop(struct yt921x_priv *priv)
 
 	if (!mc)
 		return;
+	mutex_lock(&priv->reg_lock);
 	WRITE_ONCE(priv->ds.qinq_ipv4_mc_enabled, false);
+	mutex_unlock(&priv->reg_lock);
 	br_qinq_mc_unregister(&mc->notifier);
 	synchronize_rcu();
 	cancel_delayed_work_sync(&mc->work);

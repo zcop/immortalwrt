@@ -103,6 +103,9 @@ struct delayed_work { int unused; };
 #define lockdep_assert_held(p) ((void)0)
 #define spin_lock_bh(p) assert(!(*(p))++)
 #define spin_unlock_bh(p) assert((*(p))-- == 1)
+static int mc_requeues;
+#define mod_delayed_work(wq,work,delay) ((void)mc_requeues++)
+#define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x) = (v))
 #define ETH_P_IP 0x0800
 #define U32_MAX UINT32_MAX
@@ -269,10 +272,17 @@ int main(void) {
   assert(registers[YT921X_ACLn_KEYm(46,2)/4] == 0xef000001);
   assert(registers[YT921X_ACLn_KEYm(46,5)/4] == 0xef800001);
   memcpy(backend.ready, backend.rules, sizeof(backend.ready));
-  yt921x_qinq_mc_prune_port(&priv, 1);
+  yt921x_qinq_mc_stp(&priv, 1, false);
   assert(withdrawn == rules[0].group && !backend.ready[0].group);
   assert(backend.ready[1].group == rules[1].group);
   assert(registers[YT921X_ACLn_ENTRY(46)/4] == 0x777000);
+  assert(backend.pruned[1][0].group == rules[0].group);
+  assert(backend.pruned[1][0].ifindex == 12 && !backend.pruned[1][0].ports);
+  yt921x_qinq_mc_stp(&priv, 1, false);
+  assert(backend.pruned[1][0].group == rules[0].group);
+  yt921x_qinq_mc_stp(&priv, 1, true);
+  assert(mc_requeues == 1 && backend.recovering == BIT(1));
+  assert(!backend.ready[1].group);
   fail_read = reads + 1;
   yt921x_mc_commit(&backend, rules);
   assert(!priv.ds.qinq_ipv4_mc_enabled && !backend.ready[1].group);

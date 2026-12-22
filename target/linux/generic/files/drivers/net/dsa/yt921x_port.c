@@ -194,7 +194,7 @@ yt921x_dsa_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
 
 	mutex_lock(&priv->reg_lock);
 	if (state != BR_STATE_FORWARDING)
-		yt921x_qinq_mc_prune_port(priv, port);
+		yt921x_qinq_mc_stp(priv, port, false);
 	do {
 		res = yt921x_reg_update_bits(priv, YT921X_STPn(0), mask, ctrl);
 		if (res)
@@ -204,6 +204,8 @@ yt921x_dsa_port_stp_state_set(struct dsa_switch *ds, int port, u8 state)
 		ctrl = !learning ? YT921X_PORT_LEARN_DIS : 0;
 		res = yt921x_reg_update_bits(priv, YT921X_PORTn_LEARN(port),
 					     mask, ctrl);
+		if (!res && state == BR_STATE_FORWARDING)
+			yt921x_qinq_mc_stp(priv, port, true);
 	} while (0);
 	mutex_unlock(&priv->reg_lock);
 

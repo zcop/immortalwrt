@@ -375,6 +375,7 @@ int yt921x_qinq_setup(struct yt921x_priv *priv);
 int yt921x_qinq_acl_setup(struct yt921x_priv *priv);
 int yt921x_qinq_acl_teardown(struct yt921x_priv *priv);
 #if IS_ENABLED(CONFIG_NET_DSA_YT921X_QINQ_MC)
+void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool forwarding);
 void yt921x_qinq_mc_start(struct yt921x_priv *priv);
 void yt921x_qinq_mc_stop(struct yt921x_priv *priv);
 void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port);
@@ -388,6 +389,7 @@ static inline bool yt921x_qinq_mc_owns_block(const struct yt921x_priv *priv,
 	return priv->qinq_mc && block == YT921X_QINQ_MC_ACL_BLOCK;
 }
 #else
+static inline void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool forwarding) {}
 static inline void yt921x_qinq_mc_start(struct yt921x_priv *priv) {}
 static inline void yt921x_qinq_mc_stop(struct yt921x_priv *priv) {}
 static inline void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port) {}
