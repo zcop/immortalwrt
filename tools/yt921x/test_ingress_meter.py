@@ -2,6 +2,7 @@
 """Behavioral test for the yt921x ingress meter profile helper."""
 
 import re
+from test_vlan_fid_mode import extract_function
 import subprocess
 import tempfile
 from pathlib import Path
@@ -29,10 +30,18 @@ def extract(src, name):
 
 def main():
     source = PORT_C.read_text()
+    qos = PORT_C.with_name("yt921x_qos_tc.c").read_text()
     helpers = "\n\n".join([
+        extract(REG96.read_text(), "yt921x_save_regs"),
+        extract(REG96.read_text(), "yt921x_restore_regs"),
+        *(extract_function(qos, n) for n in ("ldexpu64", "rate2token", "token2rate",
+                                             "burst2token", "token2burst", "yt921x_meter_tfm")),
         extract(REG96.read_text(), "yt921x_reg96_write"),
         extract(source, "yt921x_stock_ingress_rate_to_cir"),
-        extract(source, "yt921x_ingress_meter_profile_apply"),
+        extract(source, "yt921x_ingress_byte_meter"),
+        extract(source, "yt921x_ingress_packet_meter"),
+        extract(source, "yt921x_police_validate"),
+        extract(source, "yt921x_dsa_port_policer_add"),
     ])
 
     harness = r"""
@@ -76,7 +85,66 @@ typedef uint64_t u64;
 #define YT921X_METER_CTRLbc_CBS(x) FIELD_PREP(YT921X_METER_CTRLbc_CBS_M, (u64)(x))
 #define YT921X_METER_BURST_MAX ((1U << 16) - 1)
 
-struct yt921x_priv { int unused; };
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define YT921X_METER_CTRLb_CIR(x) YT921X_RATE_METER_CFG_CIR(x)
+#define YT921X_METER_CTRLc_UNIT(x) YT921X_RATE_METER_CFG_F4(x)
+#define YT921X_TOKEN_BYTE_C 1
+#define YT921X_TOKEN_PKT_C (-6)
+#define YT921X_TOKEN_RATE_C (-15)
+#define YT921X_METER_PKT_MODE 1
+#define YT921X_METER_SINGLE_BUCKET 2
+#define YT921X_METER_UNIT_MAX 7
+#define YT921X_METER_RATE_MAX YT921X_RATE_CIR_MAX
+#define YT921X_FRAME_SIZE_MAX 16383
+#define YT921X_STORM_MC_TYPE_CTRL 0
+#define YT921X_STORM_MC_TYPE_CTRL_PORTS_M 0x7ff
+#define YT921X_STORM_CONFIG 4
+#define YT921X_STORM_CONFIG_EN 1
+#define YT921X_RATE_IGR_BW_ENABLE 8
+#define YT921X_RATE_IGR_BW_ENABLE_EN 16
+#define YT921X_RATE_IGR_BW_ENABLE_METER_ID_M 15
+#define YT921X_RATE_IGR_BW_ENABLE_METER_ID(p) (p)
+#define YT921X_MACn_FRAME(p) (12+4*(p))
+#define YT921X_MAC_FRAME_SIZE_M 16383
+#define ETH_HLEN 14
+#define ETH_FCS_LEN 4
+#define lower_32_bits(x) ((u32)(x))
+#define upper_32_bits(x) ((u32)((x)>>32))
+#define WARN_ON(x) (x)
+#define mul_u32_u32(a,b) ((u64)(a)*(b))
+#define dev_err_ratelimited(...) ((void)0)
+#define dev_warn(dev,...) ((void)(dev))
+#define dev_dbg(dev,...) ((void)(dev))
+#define NL_SET_ERR_MSG_MOD(e,m) ((void)(e))
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
+#define yt921x_dev(p) ((struct device *)(p))
+#define yt921x_to_priv(d) ((d)->priv)
+#define yt921x_storm_policer_supported_port(ds,p) ((p)==0)
+#define yt921x_stock_ingress_meter_token_level(p,s) (*(s)=64000U,0)
+#define yt921x_mtu_fetch(p,n) ((void)(n),1500)
+#define yt921x_8021q_fault(p,n) ((p)->fault=true)
+struct netlink_ext_ack;
+struct yt921x_meter {u32 cir,cbs,ebs;int unit;};
+struct yt921x_reg_backup {u32 reg,value;};
+struct yt921x_priv {
+	bool fault;
+	int reg_lock;
+	u32 policer_ports,policer_burst[1],policer_mtu[1];
+	u64 policer_rate_bytes_per_sec[1],policer_pps[1],policer_burst_pkt[1];
+};
+struct dsa_switch {struct yt921x_priv *priv;};
+enum { FLOW_ACTION_DROP, FLOW_ACTION_ACCEPT, FLOW_ACTION_PIPE };
+struct flow_action_police {
+	u64 rate_bytes_ps,peakrate_bytes_ps,rate_pkt_ps,burst_pkt;
+	u32 avrate,overhead,burst,mtu;
+	struct {int act_id;} exceed,notexceed;
+};
+static struct yt921x_priv priv;
+static struct dsa_switch ds={&priv};
+static u32 aux[4];
+static int fail_step,step;
+
 
 #define METER_ID 0U
 #define METER_BASE YT921X_RATE_METER_CONFIGn(YT921X_RATE_IGR_METER_BASE + METER_ID)
@@ -104,6 +172,10 @@ static int yt921x_reg_read(struct yt921x_priv *priv, u32 reg, u32 *valp)
 	int off, res;
 
 	(void)priv;
+	if (reg <= 12) {
+		*valp=aux[reg/4];
+		return 0;
+	}
 	res = reg_offset(reg, &off);
 	if (res)
 		return res;
@@ -120,6 +192,12 @@ static int yt921x_reg_write(struct yt921x_priv *priv, u32 reg, u32 val)
 	int off, res;
 
 	(void)priv;
+	if (++step == fail_step)
+		return -ERANGE;
+	if (reg <= 12) {
+		aux[reg/4]=val;
+		return 0;
+	}
 	res = reg_offset(reg, &off);
 	if (res)
 		return res;
@@ -138,6 +216,11 @@ static int yt921x_reg_write(struct yt921x_priv *priv, u32 reg, u32 val)
 	return 0;
 }
 
+static int yt921x_reg_update_bits(struct yt921x_priv *p,u32 reg,u32 m,u32 v)
+{
+	return yt921x_reg_write(p,reg,(aux[reg/4]&~m)|(v&m));
+}
+#define yt921x_reg_clear_bits(p,r,m) yt921x_reg_update_bits(p,r,m,0)
 /* @@HELPERS@@ */
 
 static int failures;
@@ -160,6 +243,9 @@ static void check_eq(const char *what, u32 got, u32 want, int line)
 
 static void reset_io(void)
 {
+	memset(&priv, 0, sizeof(priv));
+	memset(aux, 0, sizeof(aux));
+	fail_step = step = 0;
 	memset(pending, 0, sizeof(pending));
 	pending_mask = commits = nwrites = nreads = 0;
 	memset(seen, 0, sizeof(seen));
@@ -177,10 +263,11 @@ static void reset_regs(u32 w0, u32 w1, u32 w2)
 
 static int apply(u64 rate, u32 burst)
 {
-	struct yt921x_priv priv = {};
+	struct flow_action_police p = {
+		.rate_bytes_ps = rate, .burst = burst, .notexceed.act_id = FLOW_ACTION_ACCEPT,
+	};
 
-	return yt921x_ingress_meter_profile_apply(&priv, 64000U, METER_ID,
-						   rate, burst);
+	return yt921x_dsa_port_policer_add(&ds, 0, &p, NULL);
 }
 
 static u32 expected_w1(u32 cir, u32 cbs)
@@ -261,7 +348,7 @@ static void test_cbs_split_boundary(void)
 static void test_reject_without_writes(void)
 {
 	reset_regs(W0_INIT, W1_INIT, W2_F4_5);
-	CHECK_EQ(apply(1000000ULL, 0), -EINVAL);
+	CHECK_EQ(apply(1000000ULL, 0), -EOPNOTSUPP);
 	CHECK_EQ(nwrites, 0);
 	CHECK_EQ(commits, 0);
 	CHECK_EQ(committed[0], W0_INIT);
@@ -292,7 +379,8 @@ static void test_errors(void)
 		reset_regs(W0_INIT, W1_INIT, W2_F4_5);
 		fail_write_off = read_offs[i];
 		CHECK_EQ(apply(1000000ULL, 1024U * 1024U), -EIO);
-		CHECK_EQ(nwrites, i);
+		CHECK_EQ(nwrites, i + 2);
+		CHECK(priv.fault);
 		CHECK_EQ(commits, 0);
 		CHECK_EQ(committed[0], W0_INIT);
 		CHECK_EQ(committed[1], W1_INIT);
@@ -300,8 +388,41 @@ static void test_errors(void)
 	}
 }
 
+static void test_packet_mode(void)
+{
+	struct flow_action_police p = {
+		.rate_pkt_ps = 1000, .burst_pkt = 100, .notexceed.act_id = FLOW_ACTION_PIPE,
+	};
+
+	for (int i = 1; i <= 6; i++) {
+		reset_regs(W0_INIT, W1_INIT, W2_F4_5);
+		aux[0] = 0x55; aux[1] = 1; aux[2] = 7;
+		priv.policer_rate_bytes_per_sec[0] = 900;
+		fail_step = i;
+		CHECK_EQ(yt921x_dsa_port_policer_add(&ds, 0, &p, NULL), -ERANGE);
+		CHECK(!priv.fault && !priv.policer_pps[0]);
+		CHECK_EQ(priv.policer_rate_bytes_per_sec[0], 900);
+		CHECK(committed[0] == W0_INIT && committed[1] == W1_INIT && committed[2] == W2_F4_5);
+		CHECK(aux[0] == 0x55 && aux[1] == 1 && aux[2] == 7);
+	}
+	reset_regs(W0_INIT, W1_INIT, W2_F4_5);
+	aux[3] = 1522;
+	p.mtu = 1517;
+	CHECK_EQ(yt921x_dsa_port_policer_add(&ds, 0, &p, NULL), -EOPNOTSUPP);
+	CHECK(!step);
+	p.mtu = 1518;
+	CHECK_EQ(yt921x_dsa_port_policer_add(&ds, 0, &p, NULL), 0);
+	CHECK(priv.policer_pps[0] == 1000 && priv.policer_burst_pkt[0] == 100);
+	CHECK_EQ(committed[0], 0);
+	CHECK(committed[2] & YT921X_METER_CTRLc_PKT_MODE);
+	CHECK_EQ(FIELD_GET(YT921X_RATE_METER_CFG_F4_M, committed[2]), 0);
+	CHECK_EQ(FIELD_GET(YT921X_RATE_METER_CFG_CIR_M, committed[1]), 134217);
+	CHECK_EQ(FIELD_GET(YT921X_METER_CTRLbc_CBS_M, ((u64)committed[2]<<32)|committed[1]), 6400);
+}
+
 int main(void)
 {
+	test_packet_mode();
 	test_rate_conversion();
 	test_cbs_profiles();
 	test_cbs_split_boundary();
@@ -321,7 +442,7 @@ int main(void)
         c_file = Path(tmp) / "test.c"
         exe = Path(tmp) / "test"
         c_file.write_text(harness)
-        subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+        subprocess.run(["gcc", "-std=gnu11", "-Wall", "-Wextra", "-Wno-missing-field-initializers", "-Werror",
                         "-O0", str(c_file), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
 

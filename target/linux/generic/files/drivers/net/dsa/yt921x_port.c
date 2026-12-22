@@ -413,30 +413,14 @@ yt921x_stock_ingress_rate_to_cir(u64 rate_bytes_per_sec, u32 token_level,
 }
 
 static int
-yt921x_ingress_meter_profile_apply(struct yt921x_priv *priv, u32 token_level,
-				   u32 meter_id, u64 rate_bytes_per_sec,
-				   u32 burst_bytes)
+yt921x_ingress_byte_meter(u32 token_level, u64 rate_bytes_per_sec,
+			   u32 burst_bytes, u32 words[3])
 {
-	u32 meter_idx = meter_id + YT921X_RATE_IGR_METER_BASE;
-	u32 meter_base = YT921X_RATE_METER_CONFIGn(meter_idx);
-	u32 words[3];
 	u64 cbs_packed;
 	u32 cbs;
 	u32 cir;
 	u32 f4;
 	int res;
-
-	res = yt921x_reg_read(priv, meter_base, &words[0]);
-	if (res)
-		return res;
-	res = yt921x_reg_read(priv, YT921X_RATE_METER_CONFIG_WORD1(meter_idx),
-			      &words[1]);
-	if (res)
-		return res;
-	res = yt921x_reg_read(priv, YT921X_RATE_METER_CONFIG_WORD2(meter_idx),
-			      &words[2]);
-	if (res)
-		return res;
 
 	/* Stock ingress path uses BPS mode with token-unit defaults and
 	 * color-blind drop on Y/R for out-of-profile traffic.
@@ -479,7 +463,7 @@ yt921x_ingress_meter_profile_apply(struct yt921x_priv *priv, u32 token_level,
 	words[1] &= ~YT921X_RATE_METER_CFG_CIR_M;
 	words[1] |= YT921X_RATE_METER_CFG_CIR(cir);
 
-	return yt921x_reg96_write(priv, meter_base, words);
+	return 0;
 }
 
 int yt921x_police_validate(struct yt921x_priv *priv, int port,
@@ -533,10 +517,10 @@ bool yt921x_police_mtu_ok(struct yt921x_priv *priv, int port, u32 len)
 }
 
 static int yt921x_ingress_packet_meter(struct yt921x_priv *priv, int port,
-				       u32 slot, const struct flow_action_police *p)
+				       u32 slot, const struct flow_action_police *p,
+				       u32 words[3])
 {
 	struct yt921x_meter meter;
-	u32 words[3] = {};
 	u64 cbs;
 	int res;
 
@@ -547,13 +531,13 @@ static int yt921x_ingress_packet_meter(struct yt921x_priv *priv, int port,
 	if (res)
 		return res;
 
+	words[0] = 0;
 	cbs = YT921X_METER_CTRLbc_CBS(meter.cbs);
 	words[1] = lower_32_bits(cbs) | YT921X_METER_CTRLb_CIR(meter.cir);
 	words[2] = upper_32_bits(cbs) | YT921X_METER_CTRLc_UNIT(meter.unit) |
 		   YT921X_METER_CTRLc_METER_EN | YT921X_METER_CTRLc_COLOR_BLIND |
 		   YT921X_METER_CTRLc_DROP_YR | YT921X_METER_CTRLc_PKT_MODE;
-	return yt921x_reg96_write(priv, YT921X_RATE_METER_CONFIGn(YT921X_RATE_IGR_METER_BASE + port),
-				   words);
+	return 0;
 }
 
 int
@@ -568,7 +552,7 @@ yt921x_dsa_port_policer_add(struct dsa_switch *ds, int port,
 		{ base }, { base + 4 }, { base + 8 },
 		{ YT921X_STORM_MC_TYPE_CTRL }, { YT921X_STORM_CONFIG }, { enable },
 	};
-	u32 slot;
+	u32 words[3], slot;
 	int res;
 
 	if (!yt921x_storm_policer_supported_port(ds, port))
@@ -584,13 +568,20 @@ yt921x_dsa_port_policer_add(struct dsa_switch *ds, int port,
 	if (res)
 		goto out;
 
-	if (p->rate_pkt_ps)
-		res = yt921x_ingress_packet_meter(priv, port, slot, p);
-	else
-		res = yt921x_ingress_meter_profile_apply(priv, slot, port,
-							p->rate_bytes_ps, p->burst);
-	if (res == -ERANGE || res == -EINVAL)
+	/* Build from the snapshot before touching hardware. Once writes start,
+	 * any error, including -EINVAL or -ERANGE, requires a full restore.
+	 */
+	if (p->rate_pkt_ps) {
+		res = yt921x_ingress_packet_meter(priv, port, slot, p, words);
+	} else {
+		for (unsigned int i = 0; i < ARRAY_SIZE(words); i++)
+			words[i] = regs[i].value;
+		res = yt921x_ingress_byte_meter(slot, p->rate_bytes_ps, p->burst, words);
+	}
+	if (res)
 		goto out;
+
+	res = yt921x_reg96_write(priv, base, words);
 	if (!res)
 		res = yt921x_reg_clear_bits(priv, YT921X_STORM_MC_TYPE_CTRL,
 					    YT921X_STORM_MC_TYPE_CTRL_PORTS_M);
