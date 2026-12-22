@@ -94,50 +94,75 @@ static int yt921x_lag_hash(struct yt921x_priv *priv, u32 ctrl, bool unique_lag,
 	return 0;
 }
 
-static int yt921x_lag_set(struct yt921x_priv *priv, u8 index, u16 ports_mask)
-{
-	unsigned long targets_mask = ports_mask;
-	unsigned int cnt;
-	u32 ctrl;
-	int port;
-	int res;
-
-	cnt = 0;
-	for_each_set_bit(port, &targets_mask, YT921X_PORT_NUM) {
-		ctrl = YT921X_LAG_MEMBER_PORT(port);
-		res = yt921x_reg_write(priv, YT921X_LAG_MEMBERnm(index, cnt),
-				       ctrl);
-		if (res)
-			return res;
-
-		cnt++;
-	}
-
-	ctrl = YT921X_LAG_GROUP_PORTS(ports_mask) |
-	       YT921X_LAG_GROUP_MEMBER_NUM(cnt);
-	return yt921x_reg_write(priv, YT921X_LAG_GROUPn(index), ctrl);
-}
-
-int
-yt921x_dsa_port_lag_leave(struct dsa_switch *ds, int port, struct dsa_lag lag)
+/* DSA tracks all members. The hardware transmit table must only contain
+ * ports with link and distribution enabled, including after LACP changes.
+ */
+static int yt921x_lag_sync(struct dsa_switch *ds, struct dsa_lag *lag)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	struct yt921x_reg_backup regs[YT921X_LAG_PORT_NUM + 1];
+	unsigned int index = lag->id - 1;
 	struct dsa_port *dp;
-	u32 ctrl;
+	unsigned int cnt = 0;
+	u32 mask = 0;
 	int res;
 
-	if (!lag.id || lag.id > ds->num_lag_ids)
+	dsa_lag_foreach_port(dp, ds->dst, lag)
+		if (dp->ds == ds && dp->lag_tx_enabled)
+			mask |= BIT(dp->index);
+
+	if (hweight32(mask) > YT921X_LAG_PORT_NUM)
+		return -EINVAL;
+
+	for (int i = 0; i < YT921X_LAG_PORT_NUM; i++)
+		regs[i].reg = YT921X_LAG_MEMBERnm(index, i);
+	regs[YT921X_LAG_PORT_NUM].reg = YT921X_LAG_GROUPn(index);
+	res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
+	if (res)
+		return res;
+
+	for (int port = 0; port < ds->num_ports; port++) {
+		if (!(mask & BIT(port)))
+			continue;
+		res = yt921x_reg_write(priv, YT921X_LAG_MEMBERnm(index, cnt),
+				       YT921X_LAG_MEMBER_PORT(port));
+		if (res)
+			goto rollback;
+		cnt++;
+	}
+	res = yt921x_reg_write(priv, YT921X_LAG_GROUPn(index),
+			       YT921X_LAG_GROUP_PORTS(mask) | YT921X_LAG_GROUP_MEMBER_NUM(cnt));
+	if (!res)
 		return 0;
+rollback:
+	yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
+	return res;
+}
 
-	ctrl = 0;
-	dsa_lag_foreach_port(dp, ds->dst, &lag)
-		ctrl |= BIT(dp->index);
+static int yt921x_lag_update(struct dsa_switch *ds, struct dsa_lag *lag)
+{
+	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	int res;
 
+	if (!lag->id || lag->id > ds->num_lag_ids)
+		return 0;
 	mutex_lock(&priv->reg_lock);
-	res = yt921x_lag_set(priv, lag.id - 1, ctrl);
+	res = yt921x_lag_sync(ds, lag);
 	mutex_unlock(&priv->reg_lock);
 
 	return res;
+}
+
+int yt921x_dsa_port_lag_leave(struct dsa_switch *ds, int port, struct dsa_lag lag)
+{
+	return yt921x_lag_update(ds, &lag);
+}
+
+int yt921x_dsa_port_lag_change(struct dsa_switch *ds, int port)
+{
+	struct dsa_port *dp = dsa_to_port(ds, port);
+
+	return dp->lag ? yt921x_lag_update(ds, dp->lag) : 0;
 }
 
 static int
@@ -213,7 +238,6 @@ yt921x_dsa_port_lag_join(struct dsa_switch *ds, int port, struct dsa_lag lag,
 			 struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	struct dsa_port *dp;
 	bool unique_lag;
 	unsigned int i;
 	u32 ctrl;
@@ -264,16 +288,9 @@ yt921x_dsa_port_lag_join(struct dsa_switch *ds, int port, struct dsa_lag lag,
 		}
 
 	mutex_lock(&priv->reg_lock);
-	do {
-		res = yt921x_lag_hash(priv, ctrl, unique_lag, extack);
-		if (res)
-			break;
-
-		ctrl = 0;
-		dsa_lag_foreach_port(dp, ds->dst, &lag)
-			ctrl |= BIT(dp->index);
-		res = yt921x_lag_set(priv, lag.id - 1, ctrl);
-	} while (0);
+	res = yt921x_lag_hash(priv, ctrl, unique_lag, extack);
+	if (!res)
+		res = yt921x_lag_sync(ds, &lag);
 	mutex_unlock(&priv->reg_lock);
 
 	return res;

@@ -290,6 +290,7 @@ static const struct dsa_switch_ops yt921x_dsa_switch_ops = {
 	.port_mirror_del	= yt921x_dsa_port_mirror_del,
 	.port_mirror_add	= yt921x_dsa_port_mirror_add,
 	/* lag */
+	.port_lag_change	= yt921x_dsa_port_lag_change,
 	.port_lag_leave		= yt921x_dsa_port_lag_leave,
 	.port_lag_join		= yt921x_dsa_port_lag_join,
 	/* fdb */

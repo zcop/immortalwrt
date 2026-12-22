@@ -284,6 +284,7 @@ int yt921x_dsa_port_mirror_add(struct dsa_switch *ds, int port,
 			       struct dsa_mall_mirror_tc_entry *mirror,
 			       bool ingress, struct netlink_ext_ack *extack);
 
+int yt921x_dsa_port_lag_change(struct dsa_switch *ds, int port);
 int yt921x_dsa_port_lag_leave(struct dsa_switch *ds, int port, struct dsa_lag lag);
 int yt921x_dsa_port_lag_join(struct dsa_switch *ds, int port, struct dsa_lag lag,
 			     struct netdev_lag_upper_info *info,
