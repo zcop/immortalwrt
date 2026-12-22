@@ -142,6 +142,15 @@ bool yt921x_is_external_port(const struct yt921x_priv *priv, int port);
 bool yt921x_is_primary_cpu_port(const struct yt921x_priv *priv, int port);
 bool yt921x_is_secondary_cpu_port(const struct yt921x_priv *priv, int port);
 
+struct yt921x_reg_backup {
+	u32 reg;
+	u32 value;
+};
+
+int yt921x_save_regs(struct yt921x_priv *priv, struct yt921x_reg_backup *regs,
+		     unsigned int count);
+int yt921x_restore_regs(struct yt921x_priv *priv, const struct yt921x_reg_backup *regs,
+			unsigned int count);
 int yt921x_reg_read(struct yt921x_priv *priv, u32 reg, u32 *valp);
 int yt921x_reg_write(struct yt921x_priv *priv, u32 reg, u32 val);
 int yt921x_reg_wait(struct yt921x_priv *priv, u32 reg, u32 mask, u32 *valp);

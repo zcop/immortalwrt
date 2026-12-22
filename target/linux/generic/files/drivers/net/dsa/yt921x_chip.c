@@ -275,9 +275,9 @@ int yt921x_dsa_port_enable(struct dsa_switch *ds, int port,
 		mutex_unlock(&priv->reg_lock);
 		return -EIO;
 	}
-	res = yt921x_reg_set_bits(priv, YT921X_PORTn_CTRL(port), mask);
+	res = yt921x_port_ctrl_apply_dt(priv, port, false);
 	if (!res)
-		res = yt921x_port_ctrl_apply_dt(priv, port, false);
+		res = yt921x_reg_set_bits(priv, YT921X_PORTn_CTRL(port), mask);
 	mutex_unlock(&priv->reg_lock);
 
 	if (!res && phydev)

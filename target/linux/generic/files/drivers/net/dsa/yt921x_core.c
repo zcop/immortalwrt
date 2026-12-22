@@ -156,6 +156,40 @@ int yt921x_reg_write(struct yt921x_priv *priv, u32 reg, u32 val)
 	return res;
 }
 
+/* For stable configuration registers only. List multiword tables low to
+ * high so the final write latches the restored image. Caller holds reg_lock.
+ */
+int yt921x_save_regs(struct yt921x_priv *priv, struct yt921x_reg_backup *regs,
+		     unsigned int count)
+{
+	int res;
+
+	for (unsigned int i = 0; i < count; i++) {
+		res = yt921x_reg_read(priv, regs[i].reg, &regs[i].value);
+		if (res)
+			return res;
+	}
+	return 0;
+}
+
+int yt921x_restore_regs(struct yt921x_priv *priv, const struct yt921x_reg_backup *regs,
+			unsigned int count)
+{
+	int err = 0;
+	u32 val;
+
+	for (unsigned int i = 0; i < count; i++)
+		if (yt921x_reg_write(priv, regs[i].reg, regs[i].value))
+			err = -EIO;
+	for (unsigned int i = 0; i < count; i++)
+		if (yt921x_reg_read(priv, regs[i].reg, &val) || val != regs[i].value)
+			err = -EIO;
+	if (err)
+		dev_err_ratelimited(yt921x_dev(priv), "Failed to restore registers starting at %#x\n",
+				    regs[0].reg);
+	return err;
+}
+
 int
 yt921x_reg_wait(struct yt921x_priv *priv, u32 reg, u32 mask, u32 *valp)
 {
@@ -576,6 +610,8 @@ static int yt921x_vlan_ctrl1_port_mask_set_locked(struct yt921x_priv *priv,
 {
 	struct dsa_switch *ds = &priv->ds;
 	struct dsa_port *dp;
+	struct yt921x_reg_backup regs[YT921X_PORT_NUM];
+	unsigned int n = 0;
 	u32 allowed_mask;
 	int res;
 
@@ -583,13 +619,21 @@ static int yt921x_vlan_ctrl1_port_mask_set_locked(struct yt921x_priv *priv,
 	if (req_mask & ~allowed_mask)
 		return -EINVAL;
 
+	dsa_switch_for_each_user_port(dp, ds)
+		regs[n++].reg = YT921X_PORTn_VLAN_CTRL1(dp->index);
+	res = yt921x_save_regs(priv, regs, n);
+	if (res)
+		return res;
+
 	dsa_switch_for_each_user_port(dp, ds) {
 		res = yt921x_reg_toggle_bits(priv,
 					     YT921X_PORTn_VLAN_CTRL1(dp->index),
 					     ctrl1_mask,
 					     !!(req_mask & BIT(dp->index)));
-		if (res)
+		if (res) {
+			yt921x_restore_regs(priv, regs, n);
 			return res;
+		}
 	}
 
 	return 0;
@@ -624,6 +668,8 @@ static int yt921x_mcast_port_policy_mask_set_locked(struct yt921x_priv *priv,
 {
 	struct dsa_switch *ds = &priv->ds;
 	struct dsa_port *dp;
+	struct yt921x_reg_backup regs[YT921X_PORT_NUM];
+	unsigned int n = 0;
 	u32 allowed_mask;
 	int res;
 
@@ -631,13 +677,21 @@ static int yt921x_mcast_port_policy_mask_set_locked(struct yt921x_priv *priv,
 	if (req_mask & ~allowed_mask)
 		return -EINVAL;
 
+	dsa_switch_for_each_user_port(dp, ds)
+		regs[n++].reg = YT921X_MCAST_PORT_POLICYn(dp->index);
+	res = yt921x_save_regs(priv, regs, n);
+	if (res)
+		return res;
+
 	dsa_switch_for_each_user_port(dp, ds) {
 		res = yt921x_reg_toggle_bits(priv,
 					     YT921X_MCAST_PORT_POLICYn(dp->index),
 					     policy_mask,
 					     !!(req_mask & BIT(dp->index)));
-		if (res)
+		if (res) {
+			yt921x_restore_regs(priv, regs, n);
 			return res;
+		}
 	}
 
 	return 0;
@@ -714,6 +768,9 @@ static int yt921x_dot1x_mac_based_set_locked(struct yt921x_priv *priv, u32 req_m
 {
 	struct dsa_switch *ds = &priv->ds;
 	struct dsa_port *dp;
+	struct yt921x_reg_backup regs[] = {
+		{ YT921X_DOT1X_BYPASS_CTRL }, { YT921X_DOT1X_PORT_BASED },
+	};
 	u32 allowed_mask;
 	u32 dot1x_en;
 	u32 dot1x_ctrl2;
@@ -725,13 +782,11 @@ static int yt921x_dot1x_mac_based_set_locked(struct yt921x_priv *priv, u32 req_m
 	if (req_mask & ~allowed_mask)
 		return -EINVAL;
 
-	res = yt921x_reg_read(priv, YT921X_DOT1X_PORT_BASED, &dot1x_en);
+	res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
 	if (res)
 		return res;
-
-	res = yt921x_reg_read(priv, YT921X_DOT1X_BYPASS_CTRL, &dot1x_ctrl2);
-	if (res)
-		return res;
+	dot1x_ctrl2 = regs[0].value;
+	dot1x_en = regs[1].value;
 
 	rx_permit = FIELD_GET(YT921X_DOT1X_CTRL2_RX_PERMIT_MASK_M, dot1x_ctrl2);
 	tx_permit = FIELD_GET(YT921X_DOT1X_CTRL2_TX_PERMIT_MASK_M, dot1x_ctrl2);
@@ -754,16 +809,22 @@ static int yt921x_dot1x_mac_based_set_locked(struct yt921x_priv *priv, u32 req_m
 		tx_permit |= BIT(dp->index);
 	}
 
-	res = yt921x_reg_write(priv, YT921X_DOT1X_PORT_BASED, dot1x_en);
-	if (res)
-		return res;
-
 	dot1x_ctrl2 &= ~(YT921X_DOT1X_CTRL2_RX_PERMIT_MASK_M |
 			 YT921X_DOT1X_CTRL2_TX_PERMIT_MASK_M);
 	dot1x_ctrl2 |= YT921X_DOT1X_CTRL2_RX_PERMIT_MASK(rx_permit) |
 		       YT921X_DOT1X_CTRL2_TX_PERMIT_MASK(tx_permit);
 
-	return yt921x_reg_write(priv, YT921X_DOT1X_BYPASS_CTRL, dot1x_ctrl2);
+	/* Program deny permissions before enabling any new gates. */
+	res = yt921x_reg_write(priv, YT921X_DOT1X_BYPASS_CTRL, dot1x_ctrl2);
+	if (!res)
+		res = yt921x_reg_write(priv, YT921X_DOT1X_PORT_BASED, dot1x_en);
+	if (res && yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs))) {
+		/* If the gate state is unknown, stop traffic on affected ports. */
+		dsa_switch_for_each_user_port(dp, ds)
+			if ((regs[1].value | dot1x_en) & BIT(dp->index))
+				yt921x_8021q_fault(priv, dp->index);
+	}
+	return res;
 }
 
 static int yt921x_dot1x_raw_mask_get_locked(struct yt921x_priv *priv, u32 id,

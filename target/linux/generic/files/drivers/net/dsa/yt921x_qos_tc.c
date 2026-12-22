@@ -644,8 +644,6 @@ yt921x_set_eee(struct yt921x_priv *priv, int port, struct ethtool_keee *e)
 			return res;
 	}
 
-	priv->eee_ports_mask = new_mask;
-
 	/* Enable / disable port EEE */
 	res = yt921x_reg_toggle_bits(priv, YT921X_EEE_CTRL,
 				     YT921X_EEE_CTRL_ENn(port), enable);
@@ -653,20 +651,28 @@ yt921x_set_eee(struct yt921x_priv *priv, int port, struct ethtool_keee *e)
 		return res;
 	res = yt921x_reg_toggle_bits(priv, YT921X_EEEn_VAL(port),
 				     YT921X_EEE_VAL_DATA, enable);
-	if (res)
-		return res;
-
-	return 0;
+	if (!res)
+		priv->eee_ports_mask = new_mask;
+	return res;
 }
 
 int
 yt921x_dsa_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *e)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	struct yt921x_reg_backup regs[] = {
+		{ YT921X_PON_STRAP_FUNC }, { YT921X_PON_STRAP_VAL },
+		{ YT921X_EEE_CTRL }, { YT921X_EEEn_VAL(port) },
+	};
 	int res;
 
 	mutex_lock(&priv->reg_lock);
-	res = yt921x_set_eee(priv, port, e);
+	res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
+	if (!res) {
+		res = yt921x_set_eee(priv, port, e);
+		if (res)
+			yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
+	}
 	mutex_unlock(&priv->reg_lock);
 
 	return res;

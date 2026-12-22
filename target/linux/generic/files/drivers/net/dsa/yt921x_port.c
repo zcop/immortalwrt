@@ -993,6 +993,11 @@ yt921x_phylink_mac_link_up(struct phylink_config *config,
 	mutex_lock(&priv->reg_lock);
 	res = yt921x_port_up(priv, port, mode, interface, speed, duplex,
 			     tx_pause, rx_pause);
+	if (res) {
+		WRITE_ONCE(priv->ports[port].port_up, false);
+		if (yt921x_port_down(priv, port))
+			dev_err(dp->ds->dev, "Cannot disable port %d after link failure\n", port);
+	}
 	mutex_unlock(&priv->reg_lock);
 
 	if (res)
