@@ -661,6 +661,11 @@ static void test_invalid_plan(void)
 		fail("zero weight was accepted or wrote registers");
 
 	memset(&plan, 0, sizeof(plan));
+	plan_flow(&plan, 0, 0, YT921X_QOS_SCHED_FLOW_WEIGHT_MAX + 1);
+	if (yt921x_port_sched_apply(&p, 0, &plan) != -ERANGE || p.nops)
+		fail("vendor-unsupported weight was accepted or wrote registers");
+
+	memset(&plan, 0, sizeof(plan));
 	plan_flow(&plan, 0, 0, 1);
 	if (yt921x_port_sched_apply(&p, -1, &plan) != -ERANGE || p.nops)
 		fail("negative port was accepted or wrote registers");
@@ -898,7 +903,7 @@ static void test_ets_scaling(void)
 	const u8 map[8] = { 0, 1, 2, 3, 4, 5, 6, 7 };
 	const u8 priomap[16] = { 0, 1, 2, 3, 0, 1, 2, 3 };
 	const u32 weights[8] = { 2048, 1024, 512, 1 };
-	const u32 want[4] = { 1023, 512, 256, 1 };
+	const u32 want[4] = { 256, 128, 64, 1 };
 	struct tc_ets_qopt_offload_replace_params p;
 	struct yt921x_sched_plan plan;
 	int qid;

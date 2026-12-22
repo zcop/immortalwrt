@@ -947,7 +947,12 @@ enum yt921x_acl_type {
 		 YT921X_QOS_SCHED_FLOW_CWEIGHT_M | \
 		 YT921X_QOS_SCHED_FLOW_EPRIO_M | \
 		 YT921X_QOS_SCHED_FLOW_CPRIO_M)
-#define  YT921X_QOS_SCHED_FLOW_WEIGHT_MAX	GENMASK(9, 0)
+/* The register field is 10 bits wide, but the vendor yt_qos API rejects
+ * weights above YT_QOS_DWRR_MAX_WEIGHT (256). Keep the Linux offload within
+ * the supported device contract instead of accepting values stock firmware
+ * would reject.
+ */
+#define  YT921X_QOS_SCHED_FLOW_WEIGHT_MAX	256U
 /* qsch_c_dwrr_cfg_tblm_field / qsch_e_dwrr_cfg_tblm_field (tbl 0xe7/0xe8).
  * Bit 0 selects the DWRR rate unit, not an enable: BPS is 0, PPS is 1.
  */

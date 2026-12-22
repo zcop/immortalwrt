@@ -2207,7 +2207,9 @@ invented per-port SP bitmap and maps these controls explicitly.
 Plain mqprio and ETS teardown plan a fair priority0/unit-weight baseline for
 the12 UC/MC flows. ETS preserves MC flow words, assigns weighted UC bands to
 group0 and distinct priorities to strict bands, and proportionally scales
-weights exceeding the10-bit field. Group addresses use the assigned priority.
+weights exceeding the vendor-supported256 limit. The underlying field is10 bits
+wide, but stock `yt_qos_schedule_dwrr_weight_set()` rejects larger values.
+Group addresses use the assigned priority.
 The hardware convention that higher numeric priority wins remains unaccepted
 by packet evidence; reversing the tested priorities did not reverse the winner.
 
