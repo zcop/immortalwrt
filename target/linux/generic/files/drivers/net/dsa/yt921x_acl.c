@@ -1719,6 +1719,21 @@ yt921x_acl_find(const struct yt921x_priv *priv, int port, unsigned long cookie)
 	return UINT_MAX;
 }
 
+static u32 yt921x_acl_enable_word(const struct yt921x_acl_entry *entries)
+{
+	u32 ctrl = 0;
+
+	for (unsigned int j = 0; j < YT921X_ACL_ENT_PER_BLK; j++) {
+		unsigned int start;
+
+		if (!entries[j].cookie)
+			continue;
+		start = entries[j].type != U32_MAX ? j : entries[j].start;
+		ctrl |= YT921X_ACL_ENTRY_ENm(j) | YT921X_ACL_ENTRY_GRPIDm(j, start);
+	}
+	return ctrl;
+}
+
 static int
 yt921x_acl_commit(struct yt921x_priv *priv, unsigned int blkid, u8 ents_mask,
 		  u8 acts_mask)
@@ -1793,15 +1808,7 @@ yt921x_acl_commit(struct yt921x_priv *priv, unsigned int blkid, u8 ents_mask,
 		}
 	}
 
-	ctrl = 0;
-	for (unsigned int j = 0; j < YT921X_ACL_ENT_PER_BLK; j++) {
-		unsigned int start;
-
-		if (!entries[j].cookie)
-			continue;
-		start = entries[j].type != U32_MAX ? j : entries[j].start;
-		ctrl |= YT921X_ACL_ENTRY_ENm(j) | YT921X_ACL_ENTRY_GRPIDm(j, start);
-	}
+	ctrl = yt921x_acl_enable_word(entries);
 	res = yt921x_reg_write(priv, YT921X_ACLn_ENTRY(blkid), ctrl);
 	if (res) {
 		YT921X_RECORD_ERR(priv, acl_commit_errors,
@@ -1820,6 +1827,51 @@ yt921x_acl_commit(struct yt921x_priv *priv, unsigned int blkid, u8 ents_mask,
 	}
 
 	return 0;
+}
+
+/* Restore only the affected slices and group action. The cache and
+ * selector references have already been rolled back under reg_lock.
+ */
+static void yt921x_acl_repair(struct yt921x_priv *priv, unsigned int block,
+			      u8 slices, unsigned int offset, int port)
+{
+	unsigned int base = block * YT921X_ACL_ENT_PER_BLK;
+	const struct yt921x_acl_entry *entries = &priv->acl.entries[base];
+	const u32 *action = entries[offset].action;
+	u32 reg = YT921X_ACLn_ACT(base + offset);
+	u32 value;
+
+	if (yt921x_acl_commit(priv, block, slices, BIT(offset)))
+		goto fault;
+	if ((action[0] & YT921X_ACL_ACTa_FLOW_STATS_EN) &&
+	    yt921x_reg_write(priv, reg, action[0]))
+		goto fault;
+	if (yt921x_reg_read(priv, YT921X_ACLn_ENTRY(block), &value) ||
+	    value != yt921x_acl_enable_word(entries))
+		goto fault;
+	for (int i = 0; i < 3; i++)
+		if (yt921x_reg_read(priv, reg + 4 * i, &value) || value != action[i])
+			goto fault;
+	for (int i = 0; i < YT921X_ACL_ENT_PER_BLK; i++) {
+		const struct yt921x_acl_entry *e = &entries[i];
+		u64 word;
+
+		if (!(slices & BIT(i)) || !e->cookie)
+			continue;
+		if (yt921x_reg64_read(priv, YT921X_ACLn_KEYm(block, i), &word) ||
+		    word != (((u64)e->key[1] << 32) | e->key[0]) ||
+		    yt921x_reg64_read(priv, YT921X_ACLn_MASKm(block, i), &word) ||
+		    word != (((u64)e->mask[1] << 32) | e->mask[0]))
+			goto fault;
+	}
+	return;
+
+fault:
+	/* Do not recycle resources into a possibly live rule. */
+	priv->acl.fault = true;
+	dev_err(yt921x_dev(priv), "ACL block %u rollback failed, disabling port %d\n",
+		block, port);
+	yt921x_8021q_fault(priv, port);
 }
 
 static int
@@ -1892,6 +1944,7 @@ yt921x_acl_del(struct yt921x_priv *priv, int port, unsigned long cookie,
 			}
 		}
 		priv->acl.useds[blkid] += hweight8(ents_mask);
+		yt921x_acl_repair(priv, blkid, ents_mask, offset, port);
 		return res;
 	}
 
@@ -1923,7 +1976,8 @@ yt921x_acl_del(struct yt921x_priv *priv, int port, unsigned long cookie,
 }
 
 static int
-yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
+yt921x_acl_add(struct yt921x_priv *priv, int port,
+	       const struct yt921x_acl_entry *group,
 	       unsigned int size, const u32 *udfs_ctrl, unsigned int udfs_cnt,
 	       struct netlink_ext_ack *extack)
 {
@@ -1931,6 +1985,7 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 	u8 udfs_remap[YT921X_UDF_NUM] = {};
 	unsigned int used_total = 0;
 	unsigned int best_free;
+	bool attempted = false;
 	unsigned int offset = 0;
 	unsigned int blkid;
 	unsigned int free;
@@ -2050,7 +2105,7 @@ yt921x_acl_add(struct yt921x_priv *priv, const struct yt921x_acl_entry *group,
 			goto err_flow_stats;
 	}
 
-
+	attempted = true;
 	res = yt921x_acl_commit(priv, blkid, ents_mask, BIT(offset));
 	if (res)
 		goto err_flow_stats;
@@ -2088,11 +2143,9 @@ err_flow_stats:
 	}
 	if (priv->acl.useds[blkid] >= hweight8(ents_mask))
 		priv->acl.useds[blkid] -= hweight8(ents_mask);
-	yt921x_acl_commit(priv, blkid, ents_mask, BIT(offset));
-	if (group[0].flow_stats_id != YT921X_ACL_FLOW_STATS_ID_INVALID) {
-		yt921x_acl_flow_stats_clear_hw(priv, group[0].flow_stats_id);
-		yt921x_acl_flow_stats_free(priv, group[0].flow_stats_id);
-	}
+	if (attempted)
+		yt921x_acl_repair(priv, blkid, ents_mask, offset, port);
+	/* The caller owns the flowstat, meter and mirror until success. */
 	return res;
 }
 
@@ -2251,6 +2304,11 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		return -EOPNOTSUPP;
 
 	mutex_lock(&priv->reg_lock);
+	if (priv->acl.fault) {
+		NL_SET_ERR_MSG_MOD(cls->common.extack, "ACL rollback failed, restart switch before adding rules");
+		res = -EIO;
+		goto out_unlock;
+	}
 	if (yt921x_acl_find(priv, port, cls->cookie) != UINT_MAX) {
 		NL_SET_ERR_MSG_MOD(cls->common.extack,
 				   "Filter cookie already exists on this port");
@@ -2317,7 +2375,7 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 	if (res)
 		goto out_cleanup;
 
-	res = yt921x_acl_add(priv, group, size, udfs_ctrl, udfs_cnt,
+	res = yt921x_acl_add(priv, port, group, size, udfs_ctrl, udfs_cnt,
 			     cls->common.extack);
 	if (!res)
 		goto out_unlock;

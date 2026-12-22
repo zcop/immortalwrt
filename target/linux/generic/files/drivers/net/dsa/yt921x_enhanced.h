@@ -1331,6 +1331,7 @@ struct yt921x_acl_entry {
 };
 
 struct yt921x_acl {
+	bool fault;
 	unsigned char useds[YT921X_ACL_BLK_NUM];
 	struct yt921x_acl_entry entries[YT921X_ACL_NUM];
 };

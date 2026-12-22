@@ -142,6 +142,7 @@ struct dsa_switch {
 };
 
 struct yt921x_priv {
+	struct { bool fault; } acl;
 	int reg_lock;
 	bool qinq;
 	int primary_cpu_port;
@@ -368,12 +369,13 @@ static void yt921x_acl_mirror_put(struct yt921x_priv *priv, int to_local_port)
 }
 
 static int
-yt921x_acl_add(struct yt921x_priv *priv,
+yt921x_acl_add(struct yt921x_priv *priv, int port,
 	       const struct yt921x_acl_entry *group, unsigned int size,
 	       const u32 *udfs_ctrl, unsigned int udfs_cnt,
 	       struct netlink_ext_ack *extack)
 {
 	(void)priv;
+	(void)port;
 	(void)group;
 	(void)size;
 	(void)udfs_ctrl;
