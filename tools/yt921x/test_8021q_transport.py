@@ -34,7 +34,8 @@ for name in ['yt921x_vlan_fid_for_vid', 'yt921x_vlan_aware_set',
     assert match, name
     functions.append(match.group(0))
 bridge_code = common[common.index("struct yt921x_bridge_backup {"):common.index("int yt921x_dsa_port_mrouter(")]
-for name in ['yt921x_l2_fdb_aging_port_en_set', 'yt921x_port_isolation_set',
+for name in ['yt921x_lag_sync', 'yt921x_lag_update', 'yt921x_dsa_port_lag_change',
+             'yt921x_dsa_port_lag_leave', 'yt921x_l2_fdb_aging_port_en_set', 'yt921x_port_isolation_set',
              'yt921x_bridge_block_mask', 'yt921x_userport_bridge',
              'yt921x_bridge', 'yt921x_bridge_join']:
     match = re.search(r'^(?:static )?(?:int|u32)\s+' + name + r'\(.*?^\}', common, re.M | re.S)
@@ -92,8 +93,9 @@ struct bridge { struct net_device *dev; unsigned int num; };
 struct dsa_bridge { struct net_device *dev; unsigned int num; };
 struct dsa_switch;
 struct device;
-struct dsa_port { int index; struct dsa_switch *ds; struct net_device *user; struct bridge *bridge; struct dsa_port *cpu_dp; };
-struct dsa_switch { struct device *dev; struct dsa_port ports[11]; int num_ports; unsigned int max_num_bridges; bool qinq_ipv4_mc_enabled; };
+struct dsa_lag { unsigned int id; };
+struct dsa_port { int index; struct dsa_switch *ds; struct dsa_lag *lag; bool lag_tx_enabled; struct net_device *user; struct bridge *bridge; struct dsa_port *cpu_dp; };
+struct dsa_switch { struct device *dev; struct dsa_port ports[11]; int num_ports; unsigned int max_num_bridges, num_lag_ids; bool qinq_ipv4_mc_enabled; };
 struct switchdev_obj_port_vlan {
  struct { struct net_device *orig_dev; } obj;
  u16 vid, flags;
@@ -142,6 +144,9 @@ static __be32 withdrawn;
 #define BR_BCAST_FLOOD 32
 #define for_each_set_bit(i,p,n) for((i)=0;(i)<(n);(i)++) if (*(p)&BIT(i))
 #define yt921x_user_ports_mask(ds) 15
+#define hweight32 __builtin_popcount
+#define dsa_lag_foreach_port(dp,tree,group) \
+ dsa_switch_for_each_user_port(dp,ds) if((dp)->lag && (dp)->lag->id==(group)->id)
 #define dsa_port_to_bridge_port(dp) ((dp)->user)
 #define br_port_flag_is_set(dev,flag) ((dev) && ((dev)->brflags & (flag)))
 #define netif_is_bridge_port(dev) ((dev) && (dev)->bridge_port)
@@ -223,9 +228,10 @@ static int dsa_tag_8021q_bridge_join(struct dsa_switch *ds,int port,struct dsa_b
 static void dsa_tag_8021q_bridge_leave(struct dsa_switch *ds,int port,struct dsa_bridge bridge) {bridge_leave_calls++;}
 static u32 yt921x_dsa_bridge_ports(struct dsa_switch *ds,const struct net_device *bdev) {return BIT(0)|BIT(1);}
 static int yt921x_bridge_leave(struct yt921x_priv *priv,int port) {return 0;}
-static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv) {return 0;}
 '''
 join_stubs += core[core.index('int yt921x_apply_flood_filters_locked('):core.index('/* Some registers, like VLANn_CTRL')]
+join_stubs += common[common.index('static int yt921x_sync_mrouter_masks_locked('):common.index('struct yt921x_bridge_backup {')]
+join_stubs += core[core.index('static int yt921x_mcast_dynamic_routerport_allow_mask_get_locked('):core.index('static int yt921x_dot1x_mac_based_get_locked(')]
 join_stubs += bridge_code
 tests = r'''
 static struct yt921x_priv priv;
@@ -340,7 +346,62 @@ static void test_bridge_rollback(void) {
  }
  puts("PASS bridge join, learning, isolation and flood rollback");
 }
+static void test_lag(void) {
+ struct dsa_lag lag={1},other={2};
+ struct dsa_switch *ds=&priv.ds;
+ u32 *group=&registers[YT921X_LAG_GROUPn(0)/4];
+ u32 *members=&registers[YT921X_LAG_MEMBERnm(0,0)/4];
+ reset();
+ ds->num_lag_ids=2;
+ ds->ports[0].lag=ds->ports[2].lag=&lag;
+ ds->ports[1].lag=&other;
+ ds->ports[1].lag_tx_enabled=true;
+ assert(!yt921x_dsa_port_lag_change(ds,0) && !*group);
+ ds->ports[2].lag_tx_enabled=true;
+ assert(!yt921x_dsa_port_lag_change(ds,2));
+ assert(*group==(YT921X_LAG_GROUP_PORTS(4)|1) && members[0]==2);
+ ds->ports[0].lag_tx_enabled=true;
+ for(int i=1;i<=3;i++) {
+  writes=0;fail_write=i;
+  assert(yt921x_dsa_port_lag_change(ds,0)==-EIO);
+  assert(*group==(YT921X_LAG_GROUP_PORTS(4)|1) && members[0]==2 && !members[1]);
+ }
+ assert(!yt921x_dsa_port_lag_change(ds,0));
+ assert(*group==(YT921X_LAG_GROUP_PORTS(5)|2) && !members[0] && members[1]==2);
+ ds->ports[0].lag_tx_enabled=false;
+ assert(!yt921x_dsa_port_lag_change(ds,0));
+ assert(*group==(YT921X_LAG_GROUP_PORTS(4)|1) && members[0]==2);
+ ds->ports[2].lag=NULL;
+ assert(!yt921x_dsa_port_lag_leave(ds,2,lag) && !*group);
+ puts("PASS LAG eligibility, recovery, last member and write rollback");
+}
+
+static void test_router_policy(void) {
+ u32 *dynamic=&registers[YT921X_MCAST_DYNAMIC_ROUTER_PORT/4];
+ u32 *unknown=&registers[YT921X_FILTER_UNK_MCAST/4];
+ u32 policy;
+ reset();priv.tag_8021q=true;
+ *dynamic=YT921X_MCAST_DYNAMIC_ROUTER_PORT_ALLOW(priv.cpu_ports_mask|BIT(1))|BIT(0);
+ u32 initial=*dynamic;
+ assert(!yt921x_mcast_dynamic_routerport_allow_mask_get_locked(&priv,&policy) && policy==2);
+ assert(!yt921x_mcast_dynamic_routerport_allow_mask_set_locked(&priv,policy));
+ assert(*dynamic==initial);
+ for(int i=0;i<4;i++)priv.ports[i].mcast_flood=true;
+ priv.ports[0].mrouter=true;
+ assert(!yt921x_sync_mrouter_masks_locked(&priv));
+ assert(*unknown==BIT(10) && *dynamic==initial);
+ priv.ports[0].mcast_flood=priv.ports[1].mcast_flood=false;
+ assert(!yt921x_refresh_flood_masks_locked(&priv));
+ assert(*unknown==(BIT(10)|BIT(1)));
+ priv.ports[0].mrouter=false;
+ assert(!yt921x_sync_mrouter_masks_locked(&priv));
+ assert(*unknown==(BIT(10)|3) && *dynamic==initial);
+ assert(!yt921x_refresh_flood_masks_locked(&priv) && *unknown==(BIT(10)|3));
+ puts("PASS flood and router policies preserve user and CPU masks");
+}
 int main(void) {
+ test_lag();
+ test_router_policy();
  test_bridge_rollback();
  test_standard_vlan();
  {
