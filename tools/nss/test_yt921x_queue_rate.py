@@ -284,6 +284,9 @@ static int yt921x_tbf_rate_to_token(u64 rate_bytes_ps,
 	fake_seen_rate_token_level = token_level;
 	if (fake_rate_error)
 		return fake_rate_error;
+	/* Simulate a rate that first fits at level five. */
+	if (token_level < 5)
+		return -EOPNOTSUPP;
 	*tokenp = TOKEN_CIR;
 	return 0;
 }
@@ -508,6 +511,8 @@ def compose(header: Path, source: Path, negative: bool) -> str:
         + "\n\n"
         + indexer
         + "\n\n"
+        + extract_function(source_src, "yt921x_tbf_tokens")
+        + "\n"
         + apply_raw
         + "\n"
         + TESTS

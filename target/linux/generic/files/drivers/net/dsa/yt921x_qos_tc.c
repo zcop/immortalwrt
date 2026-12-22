@@ -28,8 +28,8 @@ u32 yt921x_tbf_token_to_rate_kbps(u32 token, unsigned int slot_ns, u8 token_leve
 	if (exp >= 0)
 		rate_bps = div_u64((u64)token * 1000000000ULL << exp, slot_ns);
 	else
-		rate_bps = div_u64((u64)token * 1000000000ULL,
-				   (u64)slot_ns << -exp);
+		rate_bps = div64_u64((u64)token * 1000000000ULL,
+				     (u64)slot_ns << -exp);
 
 	return DIV_ROUND_CLOSEST_ULL(rate_bps, 1000);
 }
@@ -956,10 +956,7 @@ static int yt921x_tbf_rate_to_token(u64 rate_bytes_ps, unsigned int slot_ns,
 		return -EOPNOTSUPP;
 
 	token = rate2token(rate_bps, slot_ns, token_level, 4);
-	if (!token)
-		token = 1;
-
-	if (token > YT921X_PSCH_EIR_MAX)
+	if (!token || token > YT921X_PSCH_EIR_MAX)
 		return -EOPNOTSUPP;
 
 	*tokenp = token;
@@ -974,14 +971,29 @@ static int yt921x_tbf_burst_to_token(u32 max_size, u8 token_level, u32 *tokenp)
 		return -EINVAL;
 
 	token = burst2token(max_size, token_level, 2);
-	if (!token)
-		token = 1;
-
-	if (token > YT921X_PSCH_EBS_MAX)
+	if (!token || token > YT921X_PSCH_EBS_MAX)
 		return -EOPNOTSUPP;
 
 	*tokenp = token;
 	return 0;
+}
+
+/* Use the finest common unit. A zero token at every level means we
+ * cannot enforce the request, even with an otherwise valid burst.
+ */
+static int yt921x_tbf_tokens(u64 rate, u32 burst, unsigned int slot_ns,
+			    u8 *level, u32 *cir, u32 *cbs)
+{
+	int res;
+
+	for (*level = 0; *level <= 7; (*level)++) {
+		res = yt921x_tbf_rate_to_token(rate, slot_ns, *level, cir);
+		if (!res)
+			res = yt921x_tbf_burst_to_token(burst, *level, cbs);
+		if (res != -EOPNOTSUPP)
+			return res;
+	}
+	return -EOPNOTSUPP;
 }
 
 static int yt921x_tbf_del(struct yt921x_priv *priv, int port)
@@ -1011,7 +1023,7 @@ static int
 yt921x_tbf_add(struct yt921x_priv *priv, int port, struct tc_tbf_qopt_offload *qopt)
 {
 	const struct tc_tbf_qopt_offload_replace_params *params = &qopt->replace_params;
-	u8 token_level = YT921X_SHAPER_TOKEN_LEVEL_DEFAULT;
+	u8 token_level;
 	u32 old_ctrl;
 	u32 old_ebs_eir;
 	u32 cir;
@@ -1025,13 +1037,8 @@ yt921x_tbf_add(struct yt921x_priv *priv, int port, struct tc_tbf_qopt_offload *q
 	if (res)
 		return res;
 
-	res = yt921x_tbf_rate_to_token(params->rate.rate_bytes_ps,
-				       priv->port_shape_slot_ns,
-				       token_level, &cir);
-	if (res)
-		return res;
-
-	res = yt921x_tbf_burst_to_token(params->max_size, token_level, &cbs);
+	res = yt921x_tbf_tokens(params->rate.rate_bytes_ps, params->max_size,
+				priv->port_shape_slot_ns, &token_level, &cir, &cbs);
 	if (res)
 		return res;
 
@@ -1168,7 +1175,7 @@ static int
 yt921x_qsch_tbf_apply_raw(struct yt921x_priv *priv, int port, u8 qid,
 			  u64 rate_bytes_ps, u32 burst_bytes)
 {
-	u8 token_level = YT921X_SHAPER_TOKEN_LEVEL_DEFAULT;
+	u8 token_level;
 	u32 old_meter;
 	u32 old_w0;
 	u32 old_w1;
@@ -1199,12 +1206,8 @@ yt921x_qsch_tbf_apply_raw(struct yt921x_priv *priv, int port, u8 qid,
 	if (res)
 		return res;
 
-	res = yt921x_tbf_rate_to_token(rate_bytes_ps, priv->queue_shape_slot_ns,
-				       token_level, &cir);
-	if (res)
-		return res;
-
-	res = yt921x_tbf_burst_to_token(burst_bytes, token_level, &cbs);
+	res = yt921x_tbf_tokens(rate_bytes_ps, burst_bytes, priv->queue_shape_slot_ns,
+				&token_level, &cir, &cbs);
 	if (res)
 		return res;
 
