@@ -475,12 +475,6 @@ yt921x_acl_parse_key(struct yt921x_priv *priv,
 		return 0;
 	}
 
-	if (have_ports && have_ports_range) {
-		NL_SET_ERR_MSG_MOD(extack,
-				   "Simultaneous exact and ranged L4 keys are not supported");
-		return 0;
-	}
-
 	if (have_ports || have_ports_range || want_tcp_flags) {
 		if (!want_ip_proto) {
 			NL_SET_ERR_MSG_MOD(extack,
@@ -494,7 +488,7 @@ yt921x_acl_parse_key(struct yt921x_priv *priv,
 			return 0;
 		}
 
-		if (have_ports &&
+		if ((have_ports || have_ports_range) &&
 		    ip_proto != IPPROTO_TCP && ip_proto != IPPROTO_UDP) {
 			NL_SET_ERR_MSG_MOD(extack,
 					   "L4 port match supports only TCP/UDP");
@@ -691,82 +685,65 @@ meta_done:
 
 	if (have_ipv6) {
 		struct flow_match_ipv6_addrs match;
-		bool want_dst;
-		bool want_src;
 
 		flow_rule_match_ipv6_addrs(rule, &match);
-		want_dst = !!match.mask->dst.s6_addr32[0] ||
-			   !!match.mask->dst.s6_addr32[1] ||
-			   !!match.mask->dst.s6_addr32[2] ||
-			   !!match.mask->dst.s6_addr32[3];
-		want_src = !!match.mask->src.s6_addr32[0] ||
-			   !!match.mask->src.s6_addr32[1] ||
-			   !!match.mask->src.s6_addr32[2] ||
-			   !!match.mask->src.s6_addr32[3];
-		if (!ingress && want_src) {
-			NL_SET_ERR_MSG_MOD(extack,
-					   "Egress source IPv6 match is not supported");
-			return 0;
+		for (unsigned int i = 0; i < 4; i++) {
+			if (!match.mask->dst.s6_addr32[i])
+				continue;
+			entry_prepare();
+			entry->key[0] = ntohl(match.key->dst.s6_addr32[i]);
+			entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_IPV6_DA0 + i);
+			entry->mask[0] = ntohl(match.mask->dst.s6_addr32[i]);
 		}
-
-		if (want_dst)
-			for (unsigned int i = 0; i < 4; i++) {
-				entry_prepare();
-				entry->key[0] = ntohl(match.key->dst.s6_addr32[i]);
-				entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_IPV6_DA0 + i);
-				entry->mask[0] = ntohl(match.mask->dst.s6_addr32[i]);
+		for (unsigned int i = 0; i < 4; i++) {
+			if (!match.mask->src.s6_addr32[i])
+				continue;
+			if (!ingress) {
+				NL_SET_ERR_MSG_MOD(extack, "Egress source IPv6 match is not supported");
+				return 0;
 			}
-		if (want_src)
-			for (unsigned int i = 0; i < 4; i++) {
-				entry_prepare();
-				entry->key[0] = ntohl(match.key->src.s6_addr32[i]);
-				entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_IPV6_SA0 + i);
-				entry->mask[0] = ntohl(match.mask->src.s6_addr32[i]);
-			}
+			entry_prepare();
+			entry->key[0] = ntohl(match.key->src.s6_addr32[i]);
+			entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_IPV6_SA0 + i);
+			entry->mask[0] = ntohl(match.mask->src.s6_addr32[i]);
+		}
 	}
 
-	if (have_ports) {
-		struct flow_match_ports match;
-
+	if (have_ports || have_ports_range) {
 		entry_prepare();
-		flow_rule_match_ports(rule, &match);
-		entry->key[0] = (ntohs(match.key->dst) << 16) | ntohs(match.key->src);
 		entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_L4);
-		entry->mask[0] = (ntohs(match.mask->dst) << 16) |
-				 ntohs(match.mask->src);
-	}
+		if (have_ports) {
+			struct flow_match_ports match;
 
-	if (have_ports_range) {
-		struct flow_match_ports_range match;
-		u16 src_min, src_max, dst_min, dst_max;
-
-		flow_rule_match_ports_range(rule, &match);
-		src_min = ntohs(match.key->tp_min.src);
-		src_max = ntohs(match.key->tp_max.src);
-		dst_min = ntohs(match.key->tp_min.dst);
-		dst_max = ntohs(match.key->tp_max.dst);
-
-		if ((!src_min && src_max) || (!dst_min && dst_max) ||
-		    src_min > src_max || dst_min > dst_max) {
-			NL_SET_ERR_MSG_MOD(extack,
-					   "Invalid L4 port range");
-			return 0;
+			flow_rule_match_ports(rule, &match);
+			entry->mask[0] = ((u32)ntohs(match.mask->dst) << 16) |
+					 ntohs(match.mask->src);
+			entry->key[0] = (((u32)ntohs(match.key->dst) << 16) |
+					 ntohs(match.key->src)) & entry->mask[0];
 		}
+		if (have_ports_range) {
+			struct flow_match_ports_range range;
 
-		if (!src_min && !src_max && !dst_min && !dst_max) {
-			NL_SET_ERR_MSG_MOD(extack,
-					   "L4 port range requires src_port or dst_port");
-			return 0;
+			flow_rule_match_ports_range(rule, &range);
+			if (range.mask->tp_min.ports != range.mask->tp_max.ports ||
+			    !range.mask->tp_min.ports ||
+			    (range.mask->tp_min.dst && (entry->mask[0] & YT921X_ACL_BINa_L4_DPORT_M)) ||
+			    (range.mask->tp_min.src && (entry->mask[0] & YT921X_ACL_BINa_L4_SPORT_M))) {
+				NL_SET_ERR_MSG_MOD(extack, "Require one mask or range per L4 port");
+				return 0;
+			}
+			/* cls_flower checks that each upper bound exceeds its lower bound. */
+			if (range.mask->tp_min.dst) {
+				entry->key[1] |= YT921X_ACL_KEYb_L4_DPORT_RANGE_EN;
+				entry->key[0] |= (u32)ntohs(range.key->tp_min.dst) << 16;
+				entry->mask[0] |= (u32)ntohs(range.key->tp_max.dst) << 16;
+			}
+			if (range.mask->tp_min.src) {
+				entry->key[1] |= YT921X_ACL_KEYb_L4_SPORT_RANGE_EN;
+				entry->key[0] |= ntohs(range.key->tp_min.src);
+				entry->mask[0] |= ntohs(range.key->tp_max.src);
+			}
 		}
-
-		entry_prepare();
-		entry->key[0] = (dst_min << 16) | src_min;
-		entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_L4);
-		entry->mask[0] = (dst_max << 16) | src_max;
-		if (dst_min != dst_max)
-			entry->key[1] |= YT921X_ACL_KEYb_L4_DPORT_RANGE_EN;
-		if (src_min != src_max)
-			entry->key[1] |= YT921X_ACL_KEYb_L4_SPORT_RANGE_EN;
 	}
 
 	if (have_vlan) {
@@ -1015,37 +992,20 @@ meta_done:
 					   "FLOW_DISSECTOR_KEY_IP requires ip_tos/ip_ttl mask");
 			return 0;
 		}
-		if (want_tos && want_ttl) {
-			NL_SET_ERR_MSG_MOD(extack,
-					   "simultaneous ip_tos + ip_ttl match is not supported");
-			return 0;
-		}
 
 		if (want_tos) {
-			u32 udf_ctrl;
-
-			if (!n_proto_is_ipv4) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "ip_tos match requires exact protocol ip");
-				return 0;
-			}
-			if (*udfs_cntp >= YT921X_UDF_NUM) {
-				NL_SET_ERR_MSG_MOD(extack, "UDF selector limit reached");
+			if (!n_proto_is_ipv4 && !n_proto_is_ipv6) {
+				NL_SET_ERR_MSG_MOD(extack, "ip_tos requires protocol ip or ipv6");
 				return 0;
 			}
 
-			/* UDF selector captures a 32-bit L3 window from configured
-			 * offset. Match IPv4 TOS byte via top byte mask in UDF0.
-			 */
-			udf_ctrl = YT921X_UDF_CTRL_UDF_TYPE_L3 |
-				   YT921X_UDF_CTRL_UDF_OFFSET(offsetof(struct iphdr, tos));
-			entry_prepare();
-			entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_UDF0 +
-							     *udfs_cntp);
-			entry->key[0] = YT921X_ACL_BINa_UDF_UDF0((u16)match.key->tos << 8);
-			entry->mask[0] = YT921X_ACL_BINa_UDF_UDF0((u16)match.mask->tos << 8);
-			udfs_ctrl[*udfs_cntp] = udf_ctrl;
-			(*udfs_cntp)++;
+			entry = yt921x_acl_find_misc(group, size);
+			if (!entry) {
+				entry_prepare();
+				entry->key[1] = YT921X_ACL_KEYb_TYPE(YT921X_ACL_TYPE_MISC);
+			}
+			entry->key[0] |= YT921X_ACL_BINa_MISC_TOS(match.key->tos);
+			entry->mask[0] |= YT921X_ACL_BINa_MISC_TOS(match.mask->tos);
 		}
 
 		if (want_ttl) {
