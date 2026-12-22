@@ -142,20 +142,6 @@ yt921x_acl_meter_apply(struct yt921x_priv *priv, int port, u32 meter_id,
 		return -EINVAL;
 	}
 
-	if (act->police.peakrate_bytes_ps || act->police.avrate ||
-	    act->police.overhead) {
-		NL_SET_ERR_MSG_MOD(extack,
-				   "peakrate / avrate / overhead not supported");
-		return -EOPNOTSUPP;
-	}
-
-	if (act->police.exceed.act_id != FLOW_ACTION_DROP ||
-	    act->police.notexceed.act_id != FLOW_ACTION_ACCEPT) {
-		NL_SET_ERR_MSG_MOD(extack,
-				   "conform-exceed other than drop-ok not supported");
-		return -EOPNOTSUPP;
-	}
-
 	pkt_mode = !!act->police.rate_pkt_ps;
 	rate = pkt_mode ? act->police.rate_pkt_ps : act->police.rate_bytes_ps;
 	burst = pkt_mode ? act->police.burst_pkt : act->police.burst;
@@ -1353,6 +1339,11 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 	group[0].mirror_en = false;
 	group[0].mirror_to_port = 0;
 	flow_action_for_each(i, act, &rule->action) {
+		if ((action[0] & YT921X_ACL_ACTa_METER_EN) &&
+		    (act->id == FLOW_ACTION_DROP || act->id == FLOW_ACTION_TRAP)) {
+			NL_SET_ERR_MSG_MOD(extack, "Police cannot share the drop or trap meter");
+			return -EOPNOTSUPP;
+		}
 		switch (act->id) {
 		case FLOW_ACTION_ACCEPT:
 			goto actions_done;
@@ -1455,21 +1446,16 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 			action[1] |= YT921X_ACL_ACTb_PRIO(act->priority);
 			break;
 		case FLOW_ACTION_POLICE:
-			if (act->police.peakrate_bytes_ps || act->police.avrate ||
-			    act->police.overhead) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "peakrate / avrate / overhead not supported");
+			if (i || (act->police.notexceed.act_id == FLOW_ACTION_ACCEPT &&
+				  i + 1 != rule->action.num_entries)) {
+				NL_SET_ERR_MSG_MOD(extack, "Police must be first and use pipe to continue");
 				return -EOPNOTSUPP;
 			}
-			if (act->police.exceed.act_id != FLOW_ACTION_DROP ||
-			    act->police.notexceed.act_id != FLOW_ACTION_ACCEPT) {
-				NL_SET_ERR_MSG_MOD(extack,
-						   "Hardware police requires conform-exceed drop/ok");
-				return -EOPNOTSUPP;
-			}
+			group[0].police_mtu = act->police.mtu;
 			action[0] |= YT921X_ACL_ACTa_METER_EN;
-			/* Both supported police outcomes (drop/ok) terminate. */
-			goto actions_done;
+			if (act->police.notexceed.act_id == FLOW_ACTION_ACCEPT)
+				goto actions_done;
+			break;
 		case FLOW_ACTION_MANGLE: {
 			u8 dscp;
 			bool is_ipv4;
@@ -2292,6 +2278,9 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		if (act->id != FLOW_ACTION_POLICE)
 			continue;
 
+		res = yt921x_police_validate(priv, port, &act->police, cls->common.extack);
+		if (res)
+			goto out_cleanup;
 		res = yt921x_acl_meter_alloc(priv, &meter_id);
 		if (res) {
 			NL_SET_ERR_MSG_MOD(cls->common.extack,

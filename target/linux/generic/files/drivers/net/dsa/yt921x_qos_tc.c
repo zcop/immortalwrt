@@ -211,6 +211,8 @@ static const char *const yt921x_qos_stat_names[] = {
 	"qos_policer_en",
 	"qos_policer_rate_kbps",
 	"qos_policer_burst_b",
+	"qos_policer_rate_pps",
+	"qos_policer_burst_pkts",
 };
 
 static const char *const yt921x_diag_stat_names[] = {
@@ -395,6 +397,8 @@ static void yt921x_qos_telemetry_fill(struct yt921x_priv *priv, int port, u64 *d
 	rate_kbps = DIV_ROUND_UP_ULL(priv->policer_rate_bytes_per_sec[port] * 8, 1000);
 	data[j++] = rate_kbps;
 	data[j++] = priv->policer_burst[port];
+	data[j++] = priv->policer_pps[port];
+	data[j++] = priv->policer_burst_pkt[port];
 }
 
 static void yt921x_diag_telemetry_fill(struct yt921x_priv *priv, u64 *data)
@@ -772,6 +776,10 @@ yt921x_dsa_port_change_mtu(struct dsa_switch *ds, int port, int new_mtu)
 	}
 
 	mutex_lock(&priv->reg_lock);
+	if (!yt921x_police_mtu_ok(priv, port, frame_size - ETH_FCS_LEN)) {
+		mutex_unlock(&priv->reg_lock);
+		return -EBUSY;
+	}
 	res = yt921x_reg_update_bits(priv, YT921X_MACn_FRAME(port),
 				     YT921X_MAC_FRAME_SIZE_M,
 				     YT921X_MAC_FRAME_SIZE(frame_size));

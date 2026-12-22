@@ -113,7 +113,7 @@ Board-specific validation note:
 - Egress Traffic Management (Scheduling & Shaping via `tc mqprio` / `tc ets` / `tc tbf`) - PARTIAL (`mqprio`, queue/port shaping and the ETS transaction path are implemented. Queue selection and shaping have live evidence; strict/weighted ETS contention remains unaccepted)
 - Active Queue Management (WRED/RED) - UNSUPPORTED / hardware limitation (no validated silicon support for probabilistic drop math path on this target)
 - Buffer Management (tail-drop limit tuning) - TODO (stock-derived buffer/flow-control and queue/group admission defaults are programmed at `0x2801d0`, `0x281000`, `0x301000` and `0x303000`; complete threshold units, queue occupancy/drop accounting and a Linux tuning interface remain unvalidated)
-- trTCM class policing families - DONE (ingress policer dataplane path validated on CR881x; release path is enabled. Current DSA core in this tree limits active port policer scope to one port at a time.)
+- trTCM class policing families - DONE (ingress policer dataplane path validated on CR881x; release path is enabled. DSA allows one matchall policer per port. Simultaneous multi-port policing and packet rates need live validation.)
 - Multi-source traffic classification - DONE
 - 8 unicast queues + 4 multicast queues per port class - DONE
 
@@ -136,7 +136,7 @@ Board-specific validation note:
 - QoS bandwidth offload:
   - queue bandwidth shaping via `tc tbf` offload path
   - shaper telemetry/conversion path aligned to token-level + slot-time model
-  - ingress bandwidth policing via DSA policer path (release-enabled; current DSA core limits active scope to one port policer at a time)
+  - ingress bandwidth policing via DSA policer path (release-enabled; one matchall policer per port)
   - hardware queue scheduling policies via `mqprio`/`ets`
 - Bridge dataplane controls offload:
   - STP/MST state programming
@@ -180,7 +180,7 @@ Board-specific validation note:
   - `mqprio`
   - `ets`
   - `tbf`
-  - ingress policer add/del path (release; current DSA core limits active scope to one port policer at a time)
+  - ingress policer add/del path (release; one matchall policer per port)
 
 CR881x validation scope: unicast PCP0/5 queue selection and queue TBF have
 packet-level evidence. Complete ETS/SP scheduling remains open: the experimental

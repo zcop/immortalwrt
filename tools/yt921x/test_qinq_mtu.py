@@ -45,6 +45,8 @@ struct yt921x_priv { struct dsa_switch ds; int reg_lock;
 static bool yt921x_is_secondary_cpu_port(const struct yt921x_priv *priv, int port) {
 	return port == priv->secondary_cpu_port;
 }
+static u32 police_limit = UINT32_MAX;
+#define yt921x_police_mtu_ok(priv, port, len) ((u32)(len) <= police_limit)
 static int lock_depth, error, writes;
 static u32 value;
 #define mutex_lock(p) (lock_depth++)
@@ -99,6 +101,10 @@ int main(void) {
  check(true,true,8,true,max_qinq,9216);
  /* A single classic customer tag fits inside the two-tag allowance. */
  assert(1500+ETH_HLEN+ETH_FCS_LEN+VLAN_HLEN < 1526);
+ police_limit=2040;
+ writes=0;
+ assert(yt921x_dsa_port_change_mtu(&priv.ds,3,9000)==-EBUSY);
+ assert(!writes && !lock_depth);
  error=-EIO;writes=0;value=0x12345678;
  assert(yt921x_dsa_port_change_mtu(&priv.ds,3,1500)==-EIO);
  assert(value==0x12345678 && writes==1 && lock_depth==0);

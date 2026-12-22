@@ -1311,6 +1311,7 @@ struct yt921x_mib {
 };
 
 struct yt921x_acl_entry {
+	u32 police_mtu;
 	unsigned long cookie;
 	u8 meter_id;
 	u8 flow_stats_id;
@@ -1481,6 +1482,9 @@ struct yt921x_priv {
 	u16 policer_ports;
 	u64 policer_rate_bytes_per_sec[YT921X_PORT_NUM];
 	u32 policer_burst[YT921X_PORT_NUM];
+	u64 policer_pps[YT921X_PORT_NUM];
+	u64 policer_burst_pkt[YT921X_PORT_NUM];
+	u32 policer_mtu[YT921X_PORT_NUM];
 	u8 vlan_fid_mode;
 	u16 vlan_svl_fid;
 	bool devlink_params_registered;

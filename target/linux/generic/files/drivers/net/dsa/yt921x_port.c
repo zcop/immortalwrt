@@ -440,7 +440,7 @@ yt921x_ingress_meter_profile_apply(struct yt921x_priv *priv, u32 token_level,
 	 * color-blind drop on Y/R for out-of-profile traffic.
 	 */
 	f4 = FIELD_GET(YT921X_RATE_METER_CFG_F4_M, words[2]);
-	if (!f4) {
+	if (!f4 || (words[2] & YT921X_METER_CTRLc_PKT_MODE)) {
 		f4 = YT921X_RATE_TOKEN_UNIT_DEFAULT;
 		words[2] &= ~YT921X_RATE_METER_CFG_F4_M;
 		words[2] |= YT921X_RATE_METER_CFG_F4(f4);
@@ -480,109 +480,138 @@ yt921x_ingress_meter_profile_apply(struct yt921x_priv *priv, u32 token_level,
 	return yt921x_reg96_write(priv, meter_base, words);
 }
 
-static int yt921x_ingress_meter_policer_apply(struct yt921x_priv *priv)
+int yt921x_police_validate(struct yt921x_priv *priv, int port,
+			   const struct flow_action_police *p,
+			   struct netlink_ext_ack *extack)
 {
-	u32 policer_ports = priv->policer_ports & yt921x_non_cpu_port_mask(priv);
-	unsigned long targets_mask = yt921x_non_cpu_port_mask(priv);
-	u32 token_level = 0;
-	u32 c8;
-	int port;
+	u32 frame;
 	int res;
 
-	if (!policer_ports)
-		goto disable_port_ctrl;
-
-	res = yt921x_stock_ingress_meter_token_level(priv, &token_level);
-	if (res)
-		return res;
-
-disable_port_ctrl:
-	for_each_set_bit(port, &targets_mask, YT921X_PORT_NUM) {
-		u32 meter_id = port;
-
-		if (!dsa_is_user_port(&priv->ds, port))
-			continue;
-
-		res = yt921x_reg_read(priv, YT921X_RATE_IGR_BW_ENABLE + 4 * port, &c8);
-		if (res)
-			return res;
-
-		c8 &= ~(YT921X_RATE_IGR_BW_ENABLE_EN |
-			YT921X_RATE_IGR_BW_ENABLE_METER_ID_M);
-
-		if (policer_ports & BIT(port)) {
-			if (!priv->policer_rate_bytes_per_sec[port])
-				return -EINVAL;
-
-			res = yt921x_ingress_meter_profile_apply(
-				priv, token_level, meter_id,
-				priv->policer_rate_bytes_per_sec[port],
-				priv->policer_burst[port]);
-			if (res)
-				return res;
-
-			c8 |= YT921X_RATE_IGR_BW_ENABLE_EN |
-			      YT921X_RATE_IGR_BW_ENABLE_METER_ID(meter_id);
-		}
-
-		res = yt921x_reg_write(priv, YT921X_RATE_IGR_BW_ENABLE + 4 * port, c8);
-		if (res)
-			return res;
+	if (p->exceed.act_id != FLOW_ACTION_DROP ||
+	    (p->notexceed.act_id != FLOW_ACTION_ACCEPT &&
+	     p->notexceed.act_id != FLOW_ACTION_PIPE)) {
+		NL_SET_ERR_MSG_MOD(extack, "Police requires drop/ok or drop/pipe");
+		return -EOPNOTSUPP;
+	}
+	if (p->peakrate_bytes_ps || p->avrate || p->overhead ||
+	    !!p->rate_bytes_ps == !!p->rate_pkt_ps ||
+	    !(p->rate_pkt_ps ? p->burst_pkt : p->burst)) {
+		NL_SET_ERR_MSG_MOD(extack, "Require a single rate and burst without peak, average or overhead");
+		return -EOPNOTSUPP;
 	}
 
-	/* Keep legacy storm-path disabled when ingress-meter path is active. */
-	res = yt921x_reg_update_bits(priv, YT921X_STORM_MC_TYPE_CTRL,
-				     YT921X_STORM_MC_TYPE_CTRL_PORTS_M, 0);
+	/* tc can supply a finite default (e.g. 2040). It is redundant only
+	 * while every frame admitted by this MAC fits, excluding the FCS.
+	 */
+	if (!p->mtu || p->mtu >= YT921X_FRAME_SIZE_MAX)
+		return 0;
+	res = yt921x_reg_read(priv, YT921X_MACn_FRAME(port), &frame);
 	if (res)
 		return res;
-
-	res = yt921x_reg_update_bits(priv, YT921X_STORM_CONFIG,
-				     YT921X_STORM_CONFIG_EN, 0);
-	if (res)
-		return res;
-
+	frame = FIELD_GET(YT921X_MAC_FRAME_SIZE_M, frame);
+	if (!frame || frame > p->mtu + ETH_FCS_LEN) {
+		NL_SET_ERR_MSG_MOD(extack, "A separate police MTU limit cannot be offloaded");
+		return -EOPNOTSUPP;
+	}
 	return 0;
 }
 
-static int yt921x_dsa_policer_apply(struct yt921x_priv *priv)
+bool yt921x_police_mtu_ok(struct yt921x_priv *priv, int port, u32 len)
 {
-	return yt921x_ingress_meter_policer_apply(priv);
+	if (priv->policer_mtu[port] && priv->policer_mtu[port] < len)
+		return false;
+	for (int i = 0; i < YT921X_ACL_NUM; i++) {
+		const struct yt921x_acl_entry *entry = &priv->acl.entries[i];
+
+		if (entry->police_mtu && entry->police_mtu < len &&
+		    (entry->key[1] & YT921X_ACL_KEYb_SPORTn(port)))
+			return false;
+	}
+	return true;
+}
+
+static int yt921x_ingress_packet_meter(struct yt921x_priv *priv, int port,
+				       u32 slot, const struct flow_action_police *p)
+{
+	struct yt921x_meter meter;
+	u32 words[3] = {};
+	u64 cbs;
+	int res;
+
+	res = yt921x_meter_tfm(priv, port, slot, p->rate_pkt_ps, p->burst_pkt,
+			       YT921X_METER_PKT_MODE | YT921X_METER_SINGLE_BUCKET,
+			       YT921X_METER_RATE_MAX, YT921X_METER_BURST_MAX,
+			       YT921X_METER_UNIT_MAX, &meter);
+	if (res)
+		return res;
+
+	cbs = YT921X_METER_CTRLbc_CBS(meter.cbs);
+	words[1] = lower_32_bits(cbs) | YT921X_METER_CTRLb_CIR(meter.cir);
+	words[2] = upper_32_bits(cbs) | YT921X_METER_CTRLc_UNIT(meter.unit) |
+		   YT921X_METER_CTRLc_METER_EN | YT921X_METER_CTRLc_COLOR_BLIND |
+		   YT921X_METER_CTRLc_DROP_YR | YT921X_METER_CTRLc_PKT_MODE;
+	return yt921x_reg96_write(priv, YT921X_RATE_METER_CONFIGn(YT921X_RATE_IGR_METER_BASE + port),
+				   words);
 }
 
 int
 yt921x_dsa_port_policer_add(struct dsa_switch *ds, int port,
-			    const struct flow_action_police *policer,
+			    const struct flow_action_police *p,
 			    struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	u64 old_rate_bytes_per_sec;
-	u32 old_burst;
-	bool old_enabled;
-	int res = 0;
+	u32 base = YT921X_RATE_METER_CONFIGn(YT921X_RATE_IGR_METER_BASE + port);
+	u32 enable = YT921X_RATE_IGR_BW_ENABLE + 4 * port;
+	struct yt921x_reg_backup regs[] = {
+		{ base }, { base + 4 }, { base + 8 },
+		{ YT921X_STORM_MC_TYPE_CTRL }, { YT921X_STORM_CONFIG }, { enable },
+	};
+	u32 slot;
+	int res;
 
 	if (!yt921x_storm_policer_supported_port(ds, port))
 		return -EOPNOTSUPP;
-	if (!policer->rate_bytes_ps)
-		return -EINVAL;
-
 	mutex_lock(&priv->reg_lock);
+	res = yt921x_police_validate(priv, port, p, extack);
+	if (res)
+		goto out;
+	res = yt921x_stock_ingress_meter_token_level(priv, &slot);
+	if (res)
+		goto out;
+	res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
+	if (res)
+		goto out;
 
-	old_enabled = !!(priv->policer_ports & BIT(port));
-	old_rate_bytes_per_sec = priv->policer_rate_bytes_per_sec[port];
-	old_burst = priv->policer_burst[port];
-
-	priv->policer_ports |= BIT(port);
-	priv->policer_rate_bytes_per_sec[port] = policer->rate_bytes_ps;
-	priv->policer_burst[port] = policer->burst;
-
-	res = yt921x_dsa_policer_apply(priv);
+	if (p->rate_pkt_ps)
+		res = yt921x_ingress_packet_meter(priv, port, slot, p);
+	else
+		res = yt921x_ingress_meter_profile_apply(priv, slot, port,
+							p->rate_bytes_ps, p->burst);
+	if (res == -ERANGE || res == -EINVAL)
+		goto out;
+	if (!res)
+		res = yt921x_reg_clear_bits(priv, YT921X_STORM_MC_TYPE_CTRL,
+					    YT921X_STORM_MC_TYPE_CTRL_PORTS_M);
+	if (!res)
+		res = yt921x_reg_clear_bits(priv, YT921X_STORM_CONFIG, YT921X_STORM_CONFIG_EN);
+	if (!res)
+		res = yt921x_reg_update_bits(priv, enable, YT921X_RATE_IGR_BW_ENABLE_EN |
+					     YT921X_RATE_IGR_BW_ENABLE_METER_ID_M,
+					     YT921X_RATE_IGR_BW_ENABLE_EN |
+					     YT921X_RATE_IGR_BW_ENABLE_METER_ID(port));
 	if (res) {
-		if (!old_enabled)
-			priv->policer_ports &= ~BIT(port);
-		priv->policer_rate_bytes_per_sec[port] = old_rate_bytes_per_sec;
-		priv->policer_burst[port] = old_burst;
+		if (yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs)))
+			yt921x_8021q_fault(priv, port);
+		goto out;
 	}
 
+	priv->policer_ports |= BIT(port);
+	priv->policer_rate_bytes_per_sec[port] = p->rate_bytes_ps;
+	priv->policer_burst[port] = p->rate_pkt_ps ? 0 : p->burst;
+	priv->policer_pps[port] = p->rate_pkt_ps;
+	priv->policer_burst_pkt[port] = p->rate_pkt_ps ? p->burst_pkt : 0;
+	priv->policer_mtu[port] = p->mtu;
+out:
 	mutex_unlock(&priv->reg_lock);
 	return res;
 }
@@ -590,34 +619,24 @@ yt921x_dsa_port_policer_add(struct dsa_switch *ds, int port,
 void yt921x_dsa_port_policer_del(struct dsa_switch *ds, int port)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	u64 old_rate_bytes_per_sec;
-	u32 old_burst;
-	bool old_enabled;
 	int res;
 
 	if (!yt921x_storm_policer_supported_port(ds, port))
 		return;
-
 	mutex_lock(&priv->reg_lock);
-
-	old_enabled = !!(priv->policer_ports & BIT(port));
-	old_rate_bytes_per_sec = priv->policer_rate_bytes_per_sec[port];
-	old_burst = priv->policer_burst[port];
-
-	priv->policer_ports &= ~BIT(port);
-	priv->policer_rate_bytes_per_sec[port] = 0;
-	priv->policer_burst[port] = 0;
-
-	res = yt921x_dsa_policer_apply(priv);
+	res = yt921x_reg_clear_bits(priv, YT921X_RATE_IGR_BW_ENABLE + 4 * port,
+				    YT921X_RATE_IGR_BW_ENABLE_EN |
+				    YT921X_RATE_IGR_BW_ENABLE_METER_ID_M);
 	if (res) {
-		if (old_enabled)
-			priv->policer_ports |= BIT(port);
-		priv->policer_rate_bytes_per_sec[port] = old_rate_bytes_per_sec;
-		priv->policer_burst[port] = old_burst;
-		dev_warn(yt921x_dev(priv), "policer remove failed on port %d: %d\n",
-			 port, res);
+		dev_warn(yt921x_dev(priv), "policer remove failed on port %d: %d\n", port, res);
+	} else {
+		priv->policer_ports &= ~BIT(port);
+		priv->policer_rate_bytes_per_sec[port] = 0;
+		priv->policer_burst[port] = 0;
+		priv->policer_pps[port] = 0;
+		priv->policer_burst_pkt[port] = 0;
+		priv->policer_mtu[port] = 0;
 	}
-
 	mutex_unlock(&priv->reg_lock);
 }
 

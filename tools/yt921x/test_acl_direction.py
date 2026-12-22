@@ -164,6 +164,7 @@ struct yt921x_acl_entry {
 #define flow_action_mixed_hw_stats_check(action, extack) true
 #define flow_action_has_entries(action) ((action)->num_actions)
 #define flow_action_first_entry_get(action) (&(action)->entries[0])
+#define yt921x_police_validate(priv, port, p, extack) 0
 struct flow_action_entry {
 	int hw_stats;
 	int id;

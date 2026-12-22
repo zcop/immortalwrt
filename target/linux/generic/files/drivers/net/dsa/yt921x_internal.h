@@ -257,6 +257,10 @@ int yt921x_dsa_cls_flower_stats(struct dsa_switch *ds, int port,
 
 int yt921x_dsa_port_setup_tc(struct dsa_switch *ds, int port,
 			     enum tc_setup_type type, void *type_data);
+int yt921x_police_validate(struct yt921x_priv *priv, int port,
+			   const struct flow_action_police *p,
+			   struct netlink_ext_ack *extack);
+bool yt921x_police_mtu_ok(struct yt921x_priv *priv, int port, u32 len);
 int yt921x_dsa_port_policer_add(struct dsa_switch *ds, int port,
 				const struct flow_action_police *policer,
 				struct netlink_ext_ack *extack);
