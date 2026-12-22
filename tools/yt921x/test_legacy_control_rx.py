@@ -274,7 +274,8 @@ def main():
         subprocess.run(shlex.split(os.environ.get("CC", "cc")) +
                        ["-std=gnu11", "-Wall", "-Wextra", "-Werror", "-O0", *flags,
                         str(cfile), "-o", str(exe)], check=True)
-        environment = dict(os.environ, ASAN_OPTIONS="detect_leaks=1")
+        environment = dict(os.environ)
+        environment.setdefault("ASAN_OPTIONS", "detect_leaks=1")
         return subprocess.run([str(exe)], env=environment).returncode
 
 

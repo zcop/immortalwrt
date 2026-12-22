@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Run the patched real DSA VLAN-add callback through its cleanup branches."""
 from pathlib import Path
+import os
 import re
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-KERNEL = ROOT / 'build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq50xx/linux-6.18.55'
+version = (ROOT / 'target/linux/generic/kernel-6.18').read_text()
+patchlevel = re.search(r'^LINUX_VERSION-6\.18\s*=\s*(\.\d+)', version, re.M).group(1)
+target = ROOT / 'build_dir/target-aarch64_cortex-a53_musl/linux-qualcommax_ipq50xx'
+KERNEL = Path(os.environ.get('YT921X_KERNEL_SOURCE', target / f'linux-6.18{patchlevel}'))
 PATCH = ROOT / 'target/linux/generic/pending-6.18/764-net-dsa-undo-user-VLAN-on-host-setup-failure.patch'
 
 

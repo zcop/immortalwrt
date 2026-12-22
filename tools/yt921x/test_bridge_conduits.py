@@ -111,6 +111,7 @@ struct dsa_switch { int unused; };
 struct dsa_port { int index; struct dsa_port *cpu_dp; };
 struct yt921x_priv {
 	struct { bool isolated, hairpin; } ports[9];
+	bool bridge_vlan_fault[9];
 	bool tag_8021q;
 	bool qinq;
 	u16 cpu_ports_mask;
@@ -135,6 +136,23 @@ static u16 bridge_ports_mask, bridge_join_mask;
 
 #define BR_ISOLATED 1
 #define BR_HAIRPIN_MODE 2
+#define BR_LEARNING 4
+#define BR_FLOOD 8
+struct yt921x_bridge_backup { bool isolated, hairpin; };
+static int yt921x_bridge_save(struct yt921x_priv *p, int port, unsigned flags,
+			      u16 peers, struct yt921x_bridge_backup *old)
+{
+	(void)flags; (void)peers;
+	old->isolated = p->ports[port].isolated;
+	old->hairpin = p->ports[port].hairpin;
+	return 0;
+}
+static void yt921x_bridge_restore(struct yt921x_priv *p, int port,
+				  const struct yt921x_bridge_backup *old)
+{
+	p->ports[port].isolated = old->isolated;
+	p->ports[port].hairpin = old->hairpin;
+}
 #define dsa_port_to_bridge_port(dp) (port_bridge[(dp)->index])
 #define br_port_flag_is_set(dev, f) ((dev) && ((dev)->flags & (f)))
 #define br_vlan_enabled(dev) false
