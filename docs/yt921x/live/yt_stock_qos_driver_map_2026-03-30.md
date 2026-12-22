@@ -25,7 +25,7 @@
 |---|---|---:|---|---|
 | Ingress priority classification | `0x6e`, `0x6f`, `0x70`, `0x71`, `0xbb` | `0x180000..0x188000` | `fal_tiger_qos_intPri_*`, `fal_tiger_qos_intDP_*` | DSCP/PCP/default-prio to internal prio+drop precedence. |
 | Queue mapping (prio -> qid) | `0xd3`, `0xd4` | `0x300200`, `0x300280` | `fal_tiger_qos_que_map_*` | Ucast and mcast maps are separate. |
-| Scheduler selection + DWRR | `0xd7`, `0xe6`, `0xe7`, `0xe8` | `0x300400`, `0x341000..0x343000` | `fal_tiger_qos_schedule_*` | SP path and DWRR mode/enable path. |
+| Scheduler flush + DWRR | `0xd7`, `0xe6`, `0xe7`, `0xe8` | `0x300400`, `0x341000..0x343000` | `fal_tiger_qos_schedule_*` | Global queue flush, flow C/E priority and weight, and byte/packet group-unit path. `0xe7`/`0xe8` bit0 is a rate unit, not a DWRR enable. |
 | Queue shaping/meter | `0xe4`, `0xe9`, `0xea` | `0x340008`, `0x34c000`, `0x34f000` | `fal_tiger_rate_shaping_queue_*` | Per-queue CIR/CBS/EIR/EBS + mode. |
 | Port shaping/meter | `0xe5`, `0xeb`, `0xec` | `0x34000c`, `0x354000`, `0x357000` | `fal_tiger_rate_shaping_port_*` | Per-port rate shaper. |
 | Ingress policer/meter | `0xc7`, `0xc8`, `0xce` | `0x220104`, `0x220108`, `0x220800` | `fal_tiger_rate_igrBandwidthCtrl*`, `fal_tiger_rate_meter_*` | Stock ingress-meter path. |
@@ -65,9 +65,10 @@ Implication:
   - `field3: 4@w0:0`
 - `tbl_reg_list` shape for `0xe6/0xe7/0xe8`: `132` entries (`0x84`), 1 word per entry.
   - This matches `11 ports * 12 flows/port` where `12 = 8 unicast + 4 multicast`.
-  - Practical index model used by driver header macros:
-    - `idx = port * 12 + qid` (unicast `qid 0..7`)
-    - `idx = port * 12 + 8 + qid` (multicast `qid 0..3`)
+  - Packed flow-map index model used by the current driver and vendor source:
+    - `idx = port * 8 + qid` (unicast `qid 0..7`)
+    - `idx = 88 + port * 4 + qid` (multicast `qid 0..3`)
+  - DWRR group-unit tables use a separate index, `idx = port * 12 + priority`.
 
 ### Queue shaper
 - `qsch_shp_cfg_tblm_field`:

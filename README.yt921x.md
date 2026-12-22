@@ -110,7 +110,7 @@ Board-specific validation note:
 - WoL feature family - CODE READY
 
 ### Quality of service (QoS)
-- Egress Traffic Management (Scheduling & Shaping via `tc mqprio` / `tc tbf`) - DONE (mapped to `0x342000` DWRR and `0x34c000` shaper tables; verified via live throughput deltas on CR881x)
+- Egress Traffic Management (Scheduling & Shaping via `tc mqprio` / `tc ets` / `tc tbf`) - PARTIAL (`mqprio`, queue/port shaping and the ETS transaction path are implemented. Queue selection and shaping have live evidence; strict/weighted ETS contention remains unaccepted)
 - Active Queue Management (WRED/RED) - UNSUPPORTED / hardware limitation (no validated silicon support for probabilistic drop math path on this target)
 - Buffer Management (tail-drop limit tuning) - TODO (stock-derived buffer/flow-control and queue/group admission defaults are programmed at `0x2801d0`, `0x281000`, `0x301000` and `0x303000`; complete threshold units, queue occupancy/drop accounting and a Linux tuning interface remain unvalidated)
 - trTCM class policing families - DONE (ingress policer dataplane path validated on CR881x; release path is enabled. Current DSA core in this tree limits active port policer scope to one port at a time.)

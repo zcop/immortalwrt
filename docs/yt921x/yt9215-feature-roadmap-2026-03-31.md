@@ -66,9 +66,9 @@ SP/weighted contention tests still fail, and the
 - Mirror offload:
   - mirror path wired
   - mirror QoS priority-map control wired
-- QoS offload (home target complete):
+- QoS offload (implemented safe subset; strict/weighted ETS acceptance remains open):
   - `mqprio` queue map offload
-  - `ets` SP/DWRR scheduler offload
+  - `ets` priority-group transaction path
   - `tbf` offload at port level
   - `tbf` offload at queue level
   - ingress policer offload

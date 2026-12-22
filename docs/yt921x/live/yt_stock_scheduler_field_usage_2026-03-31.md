@@ -48,8 +48,8 @@ Observed behavior:
 - mode get reads from `0xe7:f0`.
 
 ## Cross-check With Field Decode
-- `qsch_e_dwrr_cfg_tblm_field` (`0xe6`): `f0=1@w0:0`
-- `qsch_c_dwrr_cfg_tblm_field` (`0xe7/0xe8` side cfg helpers): `f0=1@w0:0`
+- `qsch_c_dwrr_cfg_tblm_field` (`0xe7`): `f0=1@w0:0`
+- `qsch_e_dwrr_cfg_tblm_field` (`0xe8`): `f0=1@w0:0`
 - `qsch_flow_map_tblm_field` (`0xe6` family): `f0..f3` at
   `[27:18]`, `[17:8]`, `[7:4]`, `[3:0]`
 
