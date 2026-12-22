@@ -110,7 +110,7 @@ static void yt921x_proc_reply_reset(struct yt921x_priv *priv)
 	priv->proc_reply_len = 0;
 }
 
-static void yt921x_proc_reply_append(struct yt921x_priv *priv, const char *fmt,
+static __printf(2, 3) void yt921x_proc_reply_append(struct yt921x_priv *priv, const char *fmt,
 				     ...)
 {
 	va_list ap;
@@ -373,8 +373,8 @@ static int yt921x_proc_reply_unknown_policy(struct yt921x_priv *priv)
 	yt921x_proc_reply_append(
 		priv,
 		"unk filter_ucast=0x%03x filter_mcast=0x%03x act_ucast=0x%08x act_mcast=0x%08x bypass_igmp=%u bypass_rma=%u\n",
-		filter_uc & YT921X_FILTER_PORTS_M,
-		filter_mc & YT921X_FILTER_PORTS_M,
+		filter_uc & (u32)YT921X_FILTER_PORTS_M,
+		filter_mc & (u32)YT921X_FILTER_PORTS_M,
 		act_uc, act_mc,
 		!!(act_mc & YT921X_ACT_UNK_MCAST_BYPASS_DROP_IGMP),
 		!!(act_mc & YT921X_ACT_UNK_MCAST_BYPASS_DROP_RMA));
@@ -717,7 +717,7 @@ static int yt921x_proc_reply_pvid_port(struct yt921x_priv *priv, u32 port)
 		return res;
 
 	yt921x_proc_reply_append(priv,
-				 "pvid p%u ctrl=0x%08x ctrl1=0x%08x cvid=%u svid=%u cvlan_drop_tag=%u cvlan_drop_untag=%u\n",
+				 "pvid p%u ctrl=0x%08x ctrl1=0x%08x cvid=%lu svid=%lu cvlan_drop_tag=%u cvlan_drop_untag=%u\n",
 				 port, ctrl, ctrl1,
 				 FIELD_GET(YT921X_PORT_VLAN_CTRL_CVID_M, ctrl),
 				 FIELD_GET(YT921X_PORT_VLAN_CTRL_SVID_M, ctrl),
@@ -839,60 +839,67 @@ void yt921x_storm_guard_workfn(struct work_struct *work)
 						struct yt921x_priv,
 						storm_guard_work);
 	u16 storm_mask = 0;
-	unsigned long targets_mask;
-	unsigned long now = jiffies;
+	struct dsa_port *dp;
+	unsigned long hold_jiffies;
 	u32 interval_ms;
 	u32 pps_limit;
-	u32 hold_ms;
 	bool enabled;
-	int port;
 
 	mutex_lock(&priv->reg_lock);
 	enabled = priv->storm_guard_enabled;
 	interval_ms = max_t(u32, priv->storm_guard_interval_ms, 100);
 	pps_limit = max_t(u32, priv->storm_guard_pps, 1);
-	hold_ms = max_t(u32, priv->storm_guard_hold_ms, 100);
+	hold_jiffies = msecs_to_jiffies(max_t(u32, priv->storm_guard_hold_ms,
+					      100));
 
-	targets_mask = yt921x_non_cpu_port_mask(priv);
-	for_each_set_bit(port, &targets_mask, YT921X_PORT_NUM) {
+	dsa_switch_for_each_user_port(dp, &priv->ds) {
+		int port = dp->index;
 		struct yt921x_port *pp = &priv->ports[port];
-		u64 rx_broadcast;
-		u64 rx_multicast;
-		u64 delta;
-		u64 pps;
+		unsigned long elapsed, now;
+		u16 port_bit = BIT(port);
+		u64 bc, mc, delta, pps;
+		int res;
 
-		if (yt921x_read_mib(priv, port))
+		res = yt921x_read_mib(priv, port);
+		now = jiffies;
+		if (res)
 			goto check_hold;
 
-		rx_broadcast = pp->mib.rx_broadcast;
-		rx_multicast = pp->mib.rx_multicast;
+		bc = pp->mib.rx_broadcast;
+		mc = pp->mib.rx_multicast;
+		elapsed = now - priv->storm_guard_last_jiffies[port];
+		if (!(priv->storm_guard_baseline_mask & port_bit) ||
+		    bc < priv->storm_guard_last_rx_broadcast[port] ||
+		    mc < priv->storm_guard_last_rx_multicast[port])
+			goto prime;
+		if (!elapsed)
+			goto check_hold;
 
-		if (!priv->storm_guard_primed) {
-			priv->storm_guard_last_rx_broadcast[port] = rx_broadcast;
-			priv->storm_guard_last_rx_multicast[port] = rx_multicast;
-			continue;
-		}
+		if (check_add_overflow(bc - priv->storm_guard_last_rx_broadcast[port],
+				       mc - priv->storm_guard_last_rx_multicast[port],
+				       &delta) || delta > U64_MAX / HZ)
+			goto prime;
+		pps = div64_u64(delta * HZ, elapsed);
+		/* MIB extension can turn a reset into a 2^32 jump. Even
+		 * minimum-size frames on these 1G ports stay below 2 Mpps.
+		 */
+		if (enabled && pps <= 2000000 && pps >= pps_limit)
+			priv->storm_guard_block_until[port] = now + hold_jiffies;
 
-		delta = (rx_broadcast - priv->storm_guard_last_rx_broadcast[port]) +
-			(rx_multicast - priv->storm_guard_last_rx_multicast[port]);
-		priv->storm_guard_last_rx_broadcast[port] = rx_broadcast;
-		priv->storm_guard_last_rx_multicast[port] = rx_multicast;
-
-		if (!enabled)
-			continue;
-
-		pps = div_u64(delta * 1000ULL, interval_ms);
-		if (pps >= pps_limit)
-			priv->storm_guard_block_until[port] =
-				now + msecs_to_jiffies(hold_ms);
+prime:
+		priv->storm_guard_last_rx_broadcast[port] = bc;
+		priv->storm_guard_last_rx_multicast[port] = mc;
+		priv->storm_guard_last_jiffies[port] = now;
+		priv->storm_guard_baseline_mask |= port_bit;
 
 check_hold:
 		if (priv->storm_guard_block_until[port] &&
 		    time_before(now, priv->storm_guard_block_until[port]))
-			storm_mask |= BIT(port);
+			storm_mask |= port_bit;
+		else
+			priv->storm_guard_block_until[port] = 0;
 	}
 
-	priv->storm_guard_primed = true;
 	priv->flood_storm_mask = enabled ? (storm_mask & YT921X_FILTER_PORTS_M) :
 					     0;
 	yt921x_apply_flood_filters_locked(priv);
@@ -950,42 +957,42 @@ static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_cc[] = {
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_ce[] = {
-	YT921X_PROC_FIELD(1, 2, 14, "meter_mode"),
-	YT921X_PROC_FIELD(1, 2, 13, "color_mode"),
-	YT921X_PROC_FIELD(2, 2, 11, "exceed_chg_pcp_cmd"),
-	YT921X_PROC_FIELD(1, 2, 10, "exceed_pri"),
-	YT921X_PROC_FIELD(3, 2, 7, "exceed_chg_pri_cmd"),
-	YT921X_PROC_FIELD(1, 2, 6, "exceed_dp"),
-	YT921X_PROC_FIELD(1, 2, 5, "violate_dp"),
-	YT921X_PROC_FIELD(1, 2, 4, "exceed_dei"),
-	YT921X_PROC_FIELD(4, 2, 0, "violate_pri"),
-	YT921X_PROC_FIELD(12, 1, 20, "cbs"),
+	YT921X_PROC_FIELD(1, 2, 14, "meter_en"),
+	YT921X_PROC_FIELD(1, 2, 13, "cf"),
+	YT921X_PROC_FIELD(2, 2, 11, "drop_color"),
+	YT921X_PROC_FIELD(1, 2, 10, "color_mode"),
+	YT921X_PROC_FIELD(3, 2, 7, "token_unit"),
+	YT921X_PROC_FIELD(1, 2, 6, "byte_rate_mode"),
+	YT921X_PROC_FIELD(1, 2, 5, "rate_mode"),
+	YT921X_PROC_FIELD(1, 2, 4, "meter_mode"),
+	YT921X_PROC_FIELD(4, 2, 0, "cbs_hi"),
+	YT921X_PROC_FIELD(12, 1, 20, "cbs_lo"),
 	YT921X_PROC_FIELD(18, 1, 2, "cir"),
-	YT921X_PROC_FIELD(2, 1, 0, "token_unit"),
-	YT921X_PROC_FIELD(14, 0, 18, "ebs"),
+	YT921X_PROC_FIELD(2, 1, 0, "ebs_hi"),
+	YT921X_PROC_FIELD(14, 0, 18, "ebs_lo"),
 	YT921X_PROC_FIELD(18, 0, 0, "eir"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_d3[] = {
-	YT921X_PROC_FIELD(3, 0, 28, "prio0_qid"),
-	YT921X_PROC_FIELD(3, 0, 24, "prio1_qid"),
-	YT921X_PROC_FIELD(3, 0, 20, "prio2_qid"),
-	YT921X_PROC_FIELD(3, 0, 16, "prio3_qid"),
-	YT921X_PROC_FIELD(3, 0, 12, "prio4_qid"),
-	YT921X_PROC_FIELD(3, 0, 8, "prio5_qid"),
-	YT921X_PROC_FIELD(3, 0, 4, "prio6_qid"),
-	YT921X_PROC_FIELD(3, 0, 0, "prio7_qid"),
+	YT921X_PROC_FIELD(3, 0, 28, "prio7_qid"),
+	YT921X_PROC_FIELD(3, 0, 24, "prio6_qid"),
+	YT921X_PROC_FIELD(3, 0, 20, "prio5_qid"),
+	YT921X_PROC_FIELD(3, 0, 16, "prio4_qid"),
+	YT921X_PROC_FIELD(3, 0, 12, "prio3_qid"),
+	YT921X_PROC_FIELD(3, 0, 8, "prio2_qid"),
+	YT921X_PROC_FIELD(3, 0, 4, "prio1_qid"),
+	YT921X_PROC_FIELD(3, 0, 0, "prio0_qid"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_d4[] = {
-	YT921X_PROC_FIELD(2, 0, 14, "prio0_qid"),
-	YT921X_PROC_FIELD(2, 0, 12, "prio1_qid"),
-	YT921X_PROC_FIELD(2, 0, 10, "prio2_qid"),
-	YT921X_PROC_FIELD(2, 0, 8, "prio3_qid"),
-	YT921X_PROC_FIELD(2, 0, 6, "prio4_qid"),
-	YT921X_PROC_FIELD(2, 0, 4, "prio5_qid"),
-	YT921X_PROC_FIELD(2, 0, 2, "prio6_qid"),
-	YT921X_PROC_FIELD(2, 0, 0, "prio7_qid"),
+	YT921X_PROC_FIELD(2, 0, 14, "prio7_qid"),
+	YT921X_PROC_FIELD(2, 0, 12, "prio6_qid"),
+	YT921X_PROC_FIELD(2, 0, 10, "prio5_qid"),
+	YT921X_PROC_FIELD(2, 0, 8, "prio4_qid"),
+	YT921X_PROC_FIELD(2, 0, 6, "prio3_qid"),
+	YT921X_PROC_FIELD(2, 0, 4, "prio2_qid"),
+	YT921X_PROC_FIELD(2, 0, 2, "prio1_qid"),
+	YT921X_PROC_FIELD(2, 0, 0, "prio0_qid"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_d7[] = {
@@ -995,7 +1002,7 @@ static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_d7[] = {
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_e4[] = {
-	YT921X_PROC_FIELD(5, 0, 0, "slot_time"),
+	YT921X_PROC_FIELD(12, 0, 0, "slot_time"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_0e[] = {
@@ -1025,7 +1032,7 @@ static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_2e[] = {
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_e5[] = {
-	YT921X_PROC_FIELD(5, 0, 0, "slot_time"),
+	YT921X_PROC_FIELD(12, 0, 0, "slot_time"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_de[] = {
@@ -1072,7 +1079,7 @@ static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_e9[] = {
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_ea[] = {
-	YT921X_PROC_FIELD(1, 0, 0, "slot_time_inv"),
+	YT921X_PROC_FIELD(2, 0, 0, "slot_time_inv"),
 };
 
 static const struct yt921x_proc_tbl_field_desc yt921x_tbl_fields_eb[] = {
@@ -1168,7 +1175,7 @@ static const struct yt921x_proc_tbl_desc yt921x_proc_tbl_descs[] = {
 	},
 	{
 		.id = 0x35, .name = "acl-port-ctrl", .base = YT921X_ACL_PORT_CTRL,
-		.entry_words = 1, .rw_words = 1, .entries = 11,
+		.entry_words = 1, .rw_words = 1, .entries = 1,
 	},
 	{
 		.id = 0x36, .name = "acl-block-ctrl", .base = YT921X_ACL_BLOCK_CTRL,
@@ -1176,7 +1183,7 @@ static const struct yt921x_proc_tbl_desc yt921x_proc_tbl_descs[] = {
 	},
 	{
 		.id = 0x37, .name = "acl-rule-data", .base = YT921X_ACL_RULE_DATA,
-		.entry_words = 1, .rw_words = 1, .entries = 1,
+		.entry_words = 1, .rw_words = 1, .entries = YT921X_ACL_BLK_NUM,
 	},
 	{
 		.id = 0x74, .name = "ctrlpkt-arp-act", .base = YT921X_CTRLPKT_ARP_ACT,
@@ -1196,11 +1203,11 @@ static const struct yt921x_proc_tbl_desc yt921x_proc_tbl_descs[] = {
 	},
 	{
 		.id = 0x9e, .name = "dot1x-port-based", .base = YT921X_DOT1X_PORT_BASED,
-		.entry_words = 1, .rw_words = 1, .entries = 11,
+		.entry_words = 1, .rw_words = 1, .entries = 1,
 	},
 	{
 		.id = 0x9f, .name = "dot1x-bypass-ctrl", .base = YT921X_DOT1X_BYPASS_CTRL,
-		.entry_words = 1, .rw_words = 1, .entries = 11,
+		.entry_words = 1, .rw_words = 1, .entries = 1,
 	},
 	{
 		.id = 0xa4, .name = "tbl-a4", .base = 0x180690,
@@ -1419,25 +1426,25 @@ static const struct yt921x_proc_tbl_desc yt921x_proc_tbl_descs[] = {
 	},
 	{
 		.id = 0xe9, .name = "qsch-shp-cfg", .base = 0x34c000,
-		.entry_words = 4, .rw_words = 3, .entries = 9,
+		.entry_words = 4, .rw_words = 3, .entries = YT921X_QSCH_SHP_ENTRIES,
 		.fields = yt921x_tbl_fields_e9,
 		.nfields = ARRAY_SIZE(yt921x_tbl_fields_e9),
 	},
 	{
 		.id = 0xea, .name = "qsch-meter-cfg", .base = 0x34f000,
-		.entry_words = 1, .rw_words = 1, .entries = 1,
+		.entry_words = 1, .rw_words = 1, .entries = YT921X_QSCH_SHP_ENTRIES,
 		.fields = yt921x_tbl_fields_ea,
 		.nfields = ARRAY_SIZE(yt921x_tbl_fields_ea),
 	},
 	{
 		.id = 0xeb, .name = "psch-shp-cfg", .base = 0x354000,
-		.entry_words = 2, .rw_words = 2, .entries = 5,
+		.entry_words = 2, .rw_words = 2, .entries = YT921X_PSCH_SHP_PORTS,
 		.fields = yt921x_tbl_fields_eb,
 		.nfields = ARRAY_SIZE(yt921x_tbl_fields_eb),
 	},
 	{
 		.id = 0xec, .name = "psch-meter-cfg", .base = 0x357000,
-		.entry_words = 1, .rw_words = 1, .entries = 1,
+		.entry_words = 1, .rw_words = 1, .entries = YT921X_PSCH_SHP_PORTS,
 		.fields = yt921x_tbl_fields_ec,
 		.nfields = ARRAY_SIZE(yt921x_tbl_fields_ec),
 	},
@@ -1678,14 +1685,11 @@ static int yt921x_proc_run(struct yt921x_priv *priv, char *cmd)
 			yt921x_proc_reply_append(
 				priv,
 				"flood mcast=0x%03x bcast=0x%03x base_mcast=0x%03x base_bcast=0x%03x storm=0x%03x\n",
-				mcast_mask & YT921X_FILTER_PORTS_M,
-				bcast_mask & YT921X_FILTER_PORTS_M,
-				priv->flood_mcast_base_mask &
-					YT921X_FILTER_PORTS_M,
-				priv->flood_bcast_base_mask &
-					YT921X_FILTER_PORTS_M,
-				priv->flood_storm_mask &
-					YT921X_FILTER_PORTS_M);
+				mcast_mask & (u32)YT921X_FILTER_PORTS_M,
+				bcast_mask & (u32)YT921X_FILTER_PORTS_M,
+				priv->flood_mcast_base_mask & (u32)YT921X_FILTER_PORTS_M,
+				priv->flood_bcast_base_mask & (u32)YT921X_FILTER_PORTS_M,
+				priv->flood_storm_mask & (u32)YT921X_FILTER_PORTS_M);
 		mutex_unlock(&priv->reg_lock);
 		goto out;
 	}
@@ -1719,12 +1723,9 @@ static int yt921x_proc_run(struct yt921x_priv *priv, char *cmd)
 				priv,
 				"flood set %s=0x%03x -> mcast=0x%03x bcast=0x%03x (storm=0x%03x)\n",
 				argv[1], mask,
-				priv->flood_mcast_base_mask &
-					YT921X_FILTER_PORTS_M,
-				priv->flood_bcast_base_mask &
-					YT921X_FILTER_PORTS_M,
-				priv->flood_storm_mask &
-					YT921X_FILTER_PORTS_M);
+				priv->flood_mcast_base_mask & (u32)YT921X_FILTER_PORTS_M,
+				priv->flood_bcast_base_mask & (u32)YT921X_FILTER_PORTS_M,
+				priv->flood_storm_mask & (u32)YT921X_FILTER_PORTS_M);
 		mutex_unlock(&priv->reg_lock);
 		goto out;
 	}
@@ -2275,8 +2276,7 @@ out_unlock_rma:
 				priv->storm_guard_enabled, priv->storm_guard_pps,
 				priv->storm_guard_hold_ms,
 				priv->storm_guard_interval_ms,
-				priv->flood_storm_mask &
-					YT921X_FILTER_PORTS_M);
+				priv->flood_storm_mask & (u32)YT921X_FILTER_PORTS_M);
 			mutex_unlock(&priv->reg_lock);
 			goto out;
 		}
@@ -2311,7 +2311,7 @@ out_unlock_rma:
 							      100);
 			memset(priv->storm_guard_block_until, 0,
 			       sizeof(priv->storm_guard_block_until));
-			priv->storm_guard_primed = false;
+			priv->storm_guard_baseline_mask = 0;
 			priv->flood_storm_mask = 0;
 			res = yt921x_apply_flood_filters_locked(priv);
 			mutex_unlock(&priv->reg_lock);

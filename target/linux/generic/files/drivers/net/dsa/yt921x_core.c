@@ -1178,7 +1178,7 @@ yt921x_storm_guard_param_set_locked(struct yt921x_priv *priv, u32 id,
 
 	memset(priv->storm_guard_block_until, 0,
 	       sizeof(priv->storm_guard_block_until));
-	priv->storm_guard_primed = false;
+	priv->storm_guard_baseline_mask = 0;
 	priv->flood_storm_mask = 0;
 
 	return yt921x_apply_flood_filters_locked(priv);

@@ -518,7 +518,7 @@ static int yt921x_mdio_probe(struct mdio_device *mdiodev)
 #if IS_ENABLED(CONFIG_NET_DSA_YT921X_DEBUG)
 	INIT_DELAYED_WORK(&priv->storm_guard_work, yt921x_storm_guard_workfn);
 	priv->storm_guard_enabled = false;
-	priv->storm_guard_primed = false;
+	priv->storm_guard_baseline_mask = 0;
 	priv->storm_guard_pps = YT921X_STORM_GUARD_DEFAULT_PPS;
 	priv->storm_guard_hold_ms = YT921X_STORM_GUARD_DEFAULT_HOLD_MS;
 	priv->storm_guard_interval_ms = YT921X_STORM_GUARD_DEFAULT_INTERVAL_MS;

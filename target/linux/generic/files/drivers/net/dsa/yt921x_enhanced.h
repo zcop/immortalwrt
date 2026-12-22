@@ -1470,11 +1470,12 @@ struct yt921x_priv {
 	u32 acl_chain_key_mask;
 	struct delayed_work storm_guard_work;
 	bool storm_guard_enabled;
-	bool storm_guard_primed;
+	u16 storm_guard_baseline_mask;
 	u32 storm_guard_pps;
 	u32 storm_guard_hold_ms;
 	u32 storm_guard_interval_ms;
 	unsigned long storm_guard_block_until[YT921X_PORT_NUM];
+	unsigned long storm_guard_last_jiffies[YT921X_PORT_NUM];
 	u64 storm_guard_last_rx_broadcast[YT921X_PORT_NUM];
 	u64 storm_guard_last_rx_multicast[YT921X_PORT_NUM];
 #endif
