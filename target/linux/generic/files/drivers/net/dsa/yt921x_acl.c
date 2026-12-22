@@ -2180,10 +2180,12 @@ yt921x_dsa_cls_flower_stats(struct dsa_switch *ds, int port,
 
 	entry = &priv->acl.entries[entid];
 	if (entry->type == U32_MAX)
-		entry = &priv->acl.entries[entry->start];
+		entry = &priv->acl.entries[round_down(entid, YT921X_ACL_ENT_PER_BLK) +
+					   entry->start];
 	if (!(entry->action[0] & YT921X_ACL_ACTa_FLOW_STATS_EN) ||
 	    entry->flow_stats_id == YT921X_ACL_FLOW_STATS_ID_INVALID) {
-		res = -EOPNOTSUPP;
+		flow_stats_update(&cls->stats, 0, 0, 0, 0, FLOW_ACTION_HW_STATS_DISABLED);
+		res = 0;
 		goto out_unlock;
 	}
 
@@ -2205,8 +2207,6 @@ yt921x_dsa_cls_flower_stats(struct dsa_switch *ds, int port,
 
 out_unlock:
 	mutex_unlock(&priv->reg_lock);
-	if (!res)
-		cls->stats.used_hw_stats = FLOW_ACTION_HW_STATS_IMMEDIATE;
 
 	return res;
 }
@@ -2269,6 +2269,7 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 	unsigned int udfs_cnt = 0;
 	u32 meter_id = YT921X_ACL_METER_ID_INVALID;
 	bool mirror_prepared = false;
+	bool stats = true;
 	unsigned int size;
 	int i;
 	int res;
@@ -2287,6 +2288,17 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		return -EOPNOTSUPP;
 	}
 
+	if (!flow_action_mixed_hw_stats_check(&rule->action, cls->common.extack))
+		return -EOPNOTSUPP;
+	if (flow_action_has_entries(&rule->action)) {
+		act = flow_action_first_entry_get(&rule->action);
+		stats = act->hw_stats != FLOW_ACTION_HW_STATS_DISABLED;
+		if (stats && !(act->hw_stats & FLOW_ACTION_HW_STATS_IMMEDIATE)) {
+			NL_SET_ERR_MSG_MOD(cls->common.extack, "Only immediate or disabled stats are supported");
+			return -EOPNOTSUPP;
+		}
+	}
+
 	size = yt921x_acl_parse(group, BIT(port), udfs_ctrl, &udfs_cnt,
 				priv, ds, cls, ingress);
 	if (!size)
@@ -2300,19 +2312,18 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 		goto out_unlock;
 	}
 
-	res = yt921x_acl_flow_stats_alloc(priv, &flow_stats_id);
-	if (res) {
-		NL_SET_ERR_MSG_MOD(cls->common.extack,
-				   "No ACL flow stats slot available");
-		goto out_unlock;
+	if (stats) {
+		res = yt921x_acl_flow_stats_alloc(priv, &flow_stats_id);
+		if (res) {
+			NL_SET_ERR_MSG_MOD(cls->common.extack,
+					   "No ACL counter available, use hw_stats disabled");
+			goto out_unlock;
+		}
+		group[0].action[0] |= YT921X_ACL_ACTa_FLOW_STATS_EN |
+			FIELD_PREP(YT921X_ACL_ACTa_FLOW_STATS_PTR, flow_stats_id);
 	}
-
 	group[0].flow_stats_id = flow_stats_id;
 	group[0].flow_stats_last = 0;
-	group[0].action[0] |= YT921X_ACL_ACTa_FLOW_STATS_EN;
-	group[0].action[0] &= ~YT921X_ACL_ACTa_FLOW_STATS_PTR;
-	group[0].action[0] |= FIELD_PREP(YT921X_ACL_ACTa_FLOW_STATS_PTR,
-					 group[0].flow_stats_id);
 
 	flow_action_for_each(i, act, &rule->action) {
 		if (act->id == FLOW_ACTION_ACCEPT || act->id == FLOW_ACTION_DROP ||

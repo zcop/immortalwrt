@@ -244,7 +244,7 @@ MODULE_PARM_DESC(ctrlpkt_lldp_act,
  * runtime would confuse tc stats consumers.
  */
 static bool yt921x_flow_stats_pkt_mode_param;
-module_param_named(flow_stats_pkt_mode, yt921x_flow_stats_pkt_mode_param, bool, 0644);
+module_param_named(flow_stats_pkt_mode, yt921x_flow_stats_pkt_mode_param, bool, 0444);
 MODULE_PARM_DESC(flow_stats_pkt_mode,
 		 "Use packet mode for ACL FLOWSTAT counters. Default 0 keeps byte mode. "
 		 "Changing this requires reboot or driver reprobe.");

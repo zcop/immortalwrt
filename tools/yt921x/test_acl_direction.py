@@ -159,7 +159,13 @@ struct yt921x_acl_entry {
 	u8 mirror_to_port;
 };
 
+#define FLOW_ACTION_HW_STATS_IMMEDIATE 1
+#define FLOW_ACTION_HW_STATS_DISABLED 4
+#define flow_action_mixed_hw_stats_check(action, extack) true
+#define flow_action_has_entries(action) ((action)->num_actions)
+#define flow_action_first_entry_get(action) (&(action)->entries[0])
 struct flow_action_entry {
+	int hw_stats;
 	int id;
 };
 
@@ -476,6 +482,7 @@ init_cls(struct flow_cls_offload *cls, struct netlink_ext_ack *extack,
 	memset(cls, 0, sizeof(*cls));
 	memset(extack, 0, sizeof(*extack));
 	cls->cookie = cookie;
+	cls->rule.action.entries[0].hw_stats = FLOW_ACTION_HW_STATS_IMMEDIATE;
 	cls->common.extack = extack;
 }
 
@@ -588,6 +595,14 @@ static int test_flow_stats_alloc_failure(void)
 	CHECK(g_flow_clear_calls == 0);
 	CHECK(g_flow_free_calls == 0);
 	CHECK(extack.msg != NULL);
+	cls.rule.action.num_actions = 1;
+	cls.rule.action.entries[0].id = FLOW_ACTION_ACCEPT;
+	cls.rule.action.entries[0].hw_stats = 2;
+	CHECK(yt921x_dsa_cls_flower_add(&ds, 1, &cls, true) == -EOPNOTSUPP);
+	CHECK(g_flow_alloc_calls == 1 && !g_add_calls);
+	cls.rule.action.entries[0].hw_stats = FLOW_ACTION_HW_STATS_DISABLED;
+	CHECK(!yt921x_dsa_cls_flower_add(&ds, 1, &cls, true));
+	CHECK(g_flow_alloc_calls == 1 && g_add_calls == 1);
 	return 0;
 }
 
