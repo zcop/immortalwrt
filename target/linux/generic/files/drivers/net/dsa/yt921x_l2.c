@@ -1418,36 +1418,74 @@ yt921x_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 	return res;
 }
 
-int
-yt921x_dsa_port_vlan_del(struct dsa_switch *ds, int port,
-			 const struct switchdev_obj_port_vlan *vlan)
+static int
+yt921x_standard_vlan_update(struct yt921x_priv *priv, int port,
+			    const struct switchdev_obj_port_vlan *vlan, bool add)
+{
+	struct dsa_port *dp = dsa_to_port(&priv->ds, port);
+	u16 vid = vlan->vid;
+	struct yt921x_reg_backup regs[] = {
+		{ YT921X_VLANn_CTRL(vid) },
+		{ YT921X_VLANn_CTRL(vid) + 4 },
+		{ YT921X_PORTn_VLAN_CTRL(port) },
+		{ YT921X_PORTn_VLAN_CTRL1(port) },
+	};
+	bool pvid = add && (vlan->flags & BRIDGE_VLAN_INFO_PVID);
+	bool update_pvid = dsa_is_user_port(&priv->ds, port) &&
+			   (!add || dsa_port_bridge_dev_get(dp)) &&
+			   (pvid || priv->bridge_pvid[port] == vid);
+	unsigned int count = update_pvid ? ARRAY_SIZE(regs) : 2;
+	int res;
+
+	if (priv->bridge_vlan_fault[port])
+		return -EIO;
+	res = yt921x_save_regs(priv, regs, count);
+	if (res)
+		return res;
+
+	if (add)
+		res = yt921x_vlan_add(priv, port, vid,
+				      vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
+	else
+		res = yt921x_vlan_del(priv, port, vid);
+	if (!res && update_pvid) {
+		res = pvid ? yt921x_pvid_set(priv, port, vid) :
+			     yt921x_pvid_clear(priv, port);
+		if (!res)
+			priv->bridge_pvid[port] = pvid ? vid : 0;
+	}
+	if (res && yt921x_restore_regs(priv, regs, count))
+		yt921x_8021q_fault(priv, port);
+
+	return res;
+}
+
+static int
+yt921x_dsa_vlan_update(struct dsa_switch *ds, int port,
+		       const struct switchdev_obj_port_vlan *vlan, bool add,
+		       struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	u16 vid = vlan->vid;
 	int res;
 
 	if (priv->tag_8021q)
-		return yt921x_8021q_bridge_vlan(priv, port, vlan, false, NULL);
+		return yt921x_8021q_bridge_vlan(priv, port, vlan, add, extack);
 
 	mutex_lock(&priv->reg_lock);
-	do {
-		res = yt921x_vlan_del(priv, port, vid);
-		if (res)
-			break;
-
-		if (dsa_is_user_port(ds, port) && priv->bridge_pvid[port] == vid) {
-			res = yt921x_pvid_clear(priv, port);
-			if (!res)
-				priv->bridge_pvid[port] = 0;
-		}
-	} while (0);
+	res = yt921x_standard_vlan_update(priv, port, vlan, add);
 	mutex_unlock(&priv->reg_lock);
 	if (res)
 		YT921X_RECORD_ERR(priv, vlan_config_errors,
 				  YT921X_TELEM_STAGE_VLAN_CFG, res, port,
-				  vid, 0, 0);
-
+				  vlan->vid, add ? vlan->flags : 0, 0);
 	return res;
+}
+
+int
+yt921x_dsa_port_vlan_del(struct dsa_switch *ds, int port,
+			 const struct switchdev_obj_port_vlan *vlan)
+{
+	return yt921x_dsa_vlan_update(ds, port, vlan, false, NULL);
 }
 
 int
@@ -1455,42 +1493,8 @@ yt921x_dsa_port_vlan_add(struct dsa_switch *ds, int port,
 			 const struct switchdev_obj_port_vlan *vlan,
 			 struct netlink_ext_ack *extack)
 {
-	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	u16 vid = vlan->vid;
-	int res;
-
-	if (priv->tag_8021q)
-		return yt921x_8021q_bridge_vlan(priv, port, vlan, true, extack);
-
-	mutex_lock(&priv->reg_lock);
-	do {
-		res = yt921x_vlan_add(priv, port, vid,
-				      vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED);
-		if (res)
-			break;
-
-		if (dsa_is_user_port(ds, port) &&
-		    dsa_port_bridge_dev_get(dsa_to_port(ds, port))) {
-			if (vlan->flags & BRIDGE_VLAN_INFO_PVID) {
-				res = yt921x_pvid_set(priv, port, vid);
-				if (!res)
-					priv->bridge_pvid[port] = vid;
-			} else if (priv->bridge_pvid[port] == vid) {
-				res = yt921x_pvid_clear(priv, port);
-				if (!res)
-					priv->bridge_pvid[port] = 0;
-			}
-		}
-	} while (0);
-	mutex_unlock(&priv->reg_lock);
-	if (res)
-		YT921X_RECORD_ERR(priv, vlan_config_errors,
-				  YT921X_TELEM_STAGE_VLAN_CFG, res, port,
-				  vid, vlan->flags, 0);
-
-	return res;
+	return yt921x_dsa_vlan_update(ds, port, vlan, true, extack);
 }
-
 
 u32 yt921x_non_cpu_port_mask(const struct yt921x_priv *priv)
 {

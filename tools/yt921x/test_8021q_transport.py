@@ -21,9 +21,13 @@ for line in header:
 common = (DRIVER / 'yt921x_l2.c').read_text()
 join = re.search(r'^int\s+yt921x_dsa_port_bridge_join\(.*?^\}', common, re.M | re.S)
 assert join
-functions = []
+core = (DRIVER / 'yt921x_core.c').read_text()
+internal = (DRIVER / 'yt921x_internal.h').read_text()
+functions = [internal[internal.index('struct yt921x_reg_backup {'):internal.index('int yt921x_save_regs(')],
+             core[core.index('int yt921x_save_regs('):core.index('int\nyt921x_reg_wait(')]]
 for name in ['yt921x_vlan_fid_for_vid', 'yt921x_vlan_aware_set',
              'yt921x_port_set_pvid', 'yt921x_vlan_add', 'yt921x_vlan_del',
+             'yt921x_pvid_clear', 'yt921x_pvid_set', 'yt921x_standard_vlan_update',
              'yt921x_direct_vlan_join_check', 'yt921x_isolate',
              'yt921x_dsa_port_bridge_leave']:
     match = re.search(r'^(?:static )?(?:int|u16|void)\s+' + name + r'\(.*?^\}', common, re.M | re.S)
@@ -65,6 +69,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define container_of_const(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 #define dev_err(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
+#define dsa_port_is_vlan_filtering(dp) ((dp)->user->vlan_filtering)
 #define NL_SET_ERR_MSG_MOD(...) ((void)0)
 #define VLAN_VID_MASK 4095
 #define BRIDGE_VLAN_INFO_PVID 2
@@ -255,7 +261,40 @@ static void svid_setup(void) {
  registers[YT921X_PORTn_VLAN_CTRL1(1)/4]=YT921X_PORT_VLAN_CTRL1_SVLAN_DROP_UNTAGGED;
  registers[YT921X_PORTn_VLAN_CTRL1(2)/4]=YT921X_PORT_VLAN_CTRL1_SVLAN_DROP_TAGGED|YT921X_PORT_VLAN_CTRL1_SVLAN_DROP_UNTAGGED;
 }
+static void test_standard_vlan(void) {
+ for(int add=0;add<=1;add++) {
+  for(int fail=0;fail<=4;fail++) {
+   reset();
+   userdev[0].vlan_filtering=true;
+   priv.bridge_pvid[0]=add ? 20 : 10;
+   u64 old=YT921X_VLAN_CTRL_PORTn(1) | (add ? 0 : YT921X_VLAN_CTRL_PORTn(0));
+   assert(!yt921x_reg64_write(&priv,YT921X_VLANn_CTRL(10),old));
+   assert(!yt921x_port_set_pvid(&priv,0,priv.bridge_pvid[0]));
+   u32 pvid=registers[YT921X_PORTn_VLAN_CTRL(0)/4];
+   u32 gate=add ? YT921X_PORT_VLAN_CTRL1_CVLAN_DROP_UNTAGGED : 0;
+   registers[YT921X_PORTn_VLAN_CTRL1(0)/4]=gate;
+   writes=0;fail_write=fail;
+   int res=yt921x_standard_vlan_update(&priv,0,&v,add);
+   if(fail) {
+    assert(res==-EIO && vlan(10)==old && !priv.bridge_vlan_fault[0]);
+    assert(registers[YT921X_PORTn_VLAN_CTRL(0)/4]==pvid);
+    assert(registers[YT921X_PORTn_VLAN_CTRL1(0)/4]==gate);
+    assert(priv.bridge_pvid[0]==(add ? 20 : 10));
+    res=yt921x_standard_vlan_update(&priv,0,&v,add);
+   }
+   assert(!res && priv.bridge_pvid[0]==(add ? 10 : 0));
+   assert(root_members(10)==(add ? 3 : 2));
+  }
+ }
+ reset();userdev[0].vlan_filtering=true;
+ fail_write=4;fail_read=9;
+ assert(yt921x_standard_vlan_update(&priv,0,&v,true)==-EIO);
+ assert(priv.bridge_vlan_fault[0]);
+ assert(yt921x_standard_vlan_update(&priv,0,&v,true)==-EIO);
+ puts("PASS standard VLAN membership, PVID rollback, retry and quarantine");
+}
 int main(void) {
+ test_standard_vlan();
  {
   struct yt921x_qinq_mc backend = { .priv = &priv };
   struct yt921x_mc_rule rules[] = {
