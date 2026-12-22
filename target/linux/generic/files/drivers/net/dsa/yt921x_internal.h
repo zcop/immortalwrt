@@ -136,6 +136,7 @@ extern const struct yt921x_mib_desc yt921x_mib_descs[];
 extern const size_t yt921x_mib_descs_count;
 extern const struct yt921x_info yt921x_infos[];
 extern const struct yt921x_reg_ops yt921x_reg_ops_mdio;
+int yt921x_smi_realign(struct yt921x_priv *priv);
 
 bool yt921x_is_external_port(const struct yt921x_priv *priv, int port);
 bool yt921x_is_primary_cpu_port(const struct yt921x_priv *priv, int port);

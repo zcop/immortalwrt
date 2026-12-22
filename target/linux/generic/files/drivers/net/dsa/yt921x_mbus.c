@@ -8,6 +8,41 @@
 
 #include "yt921x_internal.h"
 
+/* Finish or abort an interrupted four-frame transaction before chip ID.
+ * Motorcomm SMI sequence from Linux bc686737f555. Only read addresses
+ * are issued. The extra data read is a heuristic, chip detection decides.
+ */
+int yt921x_smi_realign(struct yt921x_priv *priv)
+{
+	struct yt921x_reg_mdio *mdio = priv->reg_ctx;
+	struct mii_bus *bus = mdio->bus;
+	u32 reg = YT921X_SMI_SWITCHID(mdio->switchid) | YT921X_SMI_READ;
+	int res;
+
+	mutex_lock_nested(&bus->mdio_lock, MDIO_MUTEX_NESTED);
+	for (int pass = 1; pass <= 2; pass++) {
+		for (int i = 0; i < pass; i++) {
+			res = __mdiobus_write(bus, mdio->addr, reg | YT921X_SMI_ADDR, 0);
+			if (res)
+				goto out;
+		}
+		for (int i = 0; i < 2; i++) {
+			res = __mdiobus_read(bus, mdio->addr, reg | YT921X_SMI_DATA);
+			if (res < 0)
+				goto out;
+		}
+	}
+	res = __mdiobus_read(bus, mdio->addr, reg | YT921X_SMI_DATA);
+	if (res >= 0) {
+		if (res != 0xdead)
+			dev_dbg(yt921x_dev(priv), "SMI sentinel %#x, checking chip ID\n", res);
+		res = 0;
+	}
+out:
+	mutex_unlock(&bus->mdio_lock);
+	return res;
+}
+
 static int yt921x_reg_mdio_read(void *context, u32 reg, u32 *valp)
 {
 	struct yt921x_reg_mdio *mdio = context;
