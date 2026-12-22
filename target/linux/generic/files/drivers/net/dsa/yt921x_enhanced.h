@@ -1367,6 +1367,11 @@ struct yt921x_telemetry {
 	unsigned long last_err_jiffies;
 };
 
+struct yt921x_tbf_owner {
+	u32 handle;
+	u32 parent;
+};
+
 struct yt921x_port {
 	unsigned char index;
 	struct yt921x_priv *priv;
@@ -1378,6 +1383,12 @@ struct yt921x_port {
 	bool bcast_flood;
 	bool mrouter;
 	bool port_up;
+
+	unsigned int mqprio_users;
+	u32 ets_handle;
+	u8 ets_band_queues[YT921X_PRIO_NUM];
+	struct yt921x_tbf_owner root_tbf;
+	struct yt921x_tbf_owner queue_tbf[YT921X_QSCH_SHP_QUEUES];
 
 	struct delayed_work mib_read;
 	spinlock_t stats_lock;

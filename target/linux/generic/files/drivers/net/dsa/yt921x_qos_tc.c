@@ -1325,24 +1325,24 @@ yt921x_mqprio_build_prio_qid_map(struct tc_mqprio_qopt_offload *mqprio,
 		return 0;
 	}
 
-	for (i = 0; i < YT921X_PRIO_NUM; i++) {
+	if (num_tc > YT921X_PRIO_NUM || mqprio->preemptible_tcs)
+		return -EOPNOTSUPP;
+	for (i = 0; i < num_tc; i++) {
+		if (mqprio->qopt.count[i] != 1 ||
+		    mqprio->qopt.offset[i] >= YT921X_PRIO_NUM)
+			return -EOPNOTSUPP;
+		for (int j = 0; j < i; j++)
+			if (mqprio->qopt.offset[i] == mqprio->qopt.offset[j])
+				return -EINVAL;
+	}
+
+	for (i = 0; i <= TC_PRIO_MAX; i++) {
 		u8 tc = mqprio->qopt.prio_tc_map[i];
-		u16 count;
-		u16 offset;
 
 		if (tc >= num_tc)
 			return -EINVAL;
-
-		count = mqprio->qopt.count[tc];
-		offset = mqprio->qopt.offset[tc];
-
-		/* Queue groups are not reverse-mapped yet; support 1:1 queue IDs
-		 * only for now.
-		 */
-		if (count != 1 || offset >= YT921X_PRIO_NUM)
-			return -EOPNOTSUPP;
-
-		map[i] = offset;
+		if (i < YT921X_PRIO_NUM)
+			map[i] = mqprio->qopt.offset[tc];
 	}
 
 	return 0;
@@ -1740,7 +1740,10 @@ yt921x_ets_validate(struct tc_ets_qopt_offload *qopt)
 	if (qopt->parent != TC_H_ROOT)
 		return -EOPNOTSUPP;
 
-	if (qopt->command == TC_ETS_DESTROY)
+	if (!qopt->handle)
+		return -EINVAL;
+	if (qopt->command == TC_ETS_DESTROY || qopt->command == TC_ETS_STATS ||
+	    qopt->command == TC_ETS_GRAFT)
 		return 0;
 
 	if (qopt->command != TC_ETS_REPLACE)
@@ -1917,7 +1920,15 @@ yt921x_ets_apply(struct yt921x_priv *priv, int port,
 	if (res)
 		return res;
 
-	return yt921x_port_sched_apply(priv, port, &plan);
+	res = yt921x_port_sched_apply(priv, port, &plan);
+	if (!res) {
+		u8 *queues = priv->ports[port].ets_band_queues;
+
+		memset(queues, 0, YT921X_PRIO_NUM);
+		for (int i = 0; i < YT921X_PRIO_NUM; i++)
+			queues[p->priomap[i]] |= BIT(prio_qid_map[i]);
+	}
+	return res;
 }
 
 static int
@@ -1926,157 +1937,230 @@ yt921x_ets_destroy(struct yt921x_priv *priv, int port)
 	return yt921x_mqprio_sched_apply(priv, port);
 }
 
+static int yt921x_setup_mqprio(struct yt921x_priv *priv, int port,
+			       struct tc_mqprio_qopt_offload *mqprio)
+{
+	struct net_device *dev = dsa_to_port(&priv->ds, port)->user;
+	struct yt921x_port *pp = &priv->ports[port];
+	struct yt921x_reg_backup regs[] = {
+		{ YT921X_QOS_QUEUE_MAP_UCASTn(port) },
+		{ YT921X_QOS_QUEUE_MAP_MCASTn(port) },
+	};
+	const struct tc_mqprio_qopt *q = &mqprio->qopt;
+	u8 map[YT921X_PRIO_NUM];
+	int res;
+
+	if (!dev || ((mqprio->flags & TC_MQPRIO_F_MODE) &&
+		     mqprio->mode != TC_MQPRIO_MODE_DCB) ||
+	    (mqprio->flags & (TC_MQPRIO_F_SHAPER | TC_MQPRIO_F_MIN_RATE |
+			      TC_MQPRIO_F_MAX_RATE)))
+		return -EOPNOTSUPP;
+
+	res = yt921x_mqprio_build_prio_qid_map(mqprio, map);
+	if (res)
+		return res;
+	for (int i = 0; i < q->num_tc; i++)
+		if (q->offset[i] >= dev->real_num_tx_queues)
+			return -EINVAL;
+
+	/* sch_mqprio sends no handle on teardown. A successful replacement
+	 * arrives before the old instance's zero-class disable request.
+	 */
+	if (!q->num_tc) {
+		if (!pp->mqprio_users || --pp->mqprio_users)
+			return 0;
+		netdev_reset_tc(dev);
+		if (pp->ets_handle)
+			return 0;
+	}
+
+	res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
+	if (res)
+		return res;
+	res = yt921x_mqprio_apply(priv, port, map);
+	if (!res)
+		res = yt921x_mqprio_sched_apply(priv, port);
+	if (res) {
+		yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
+		return res;
+	}
+
+	if (q->num_tc) {
+		/* The full layout was checked above. These helpers only reject
+		 * an out-of-range class count or index. sch_mqprio sets prio_tc_map.
+		 */
+		netdev_set_num_tc(dev, q->num_tc);
+		for (int i = 0; i < q->num_tc; i++)
+			netdev_set_tc_queue(dev, i, q->count[i], q->offset[i]);
+		pp->mqprio_users++;
+		pp->ets_handle = 0;
+		mqprio->qopt.hw = TC_MQPRIO_HW_OFFLOAD_TCS;
+	}
+	return 0;
+}
+
+static int yt921x_setup_ets(struct yt921x_priv *priv, int port,
+			    struct tc_ets_qopt_offload *ets)
+{
+	struct yt921x_port *pp = &priv->ports[port];
+	struct yt921x_reg_backup regs[] = {
+		{ YT921X_QOS_QUEUE_MAP_UCASTn(port) },
+		{ YT921X_QOS_QUEUE_MAP_MCASTn(port) },
+	};
+	int res;
+
+	res = yt921x_ets_validate(ets);
+	if (res)
+		return res;
+	if (ets->command != TC_ETS_REPLACE && ets->handle != pp->ets_handle)
+		return ets->command == TC_ETS_DESTROY ? 0 : -EOPNOTSUPP;
+
+	switch (ets->command) {
+	case TC_ETS_REPLACE:
+		if (pp->mqprio_users) {
+			u8 map[YT921X_PRIO_NUM];
+
+			/* The outgoing mqprio mapping must not define ETS bands. */
+			for (int i = 0; i < YT921X_PRIO_NUM; i++)
+				map[i] = i;
+			res = yt921x_save_regs(priv, regs, ARRAY_SIZE(regs));
+			if (res)
+				return res;
+			res = yt921x_mqprio_apply(priv, port, map);
+		}
+		if (!res)
+			res = yt921x_ets_apply(priv, port, &ets->replace_params);
+		if (!res)
+			pp->ets_handle = ets->handle;
+		else if (pp->mqprio_users)
+			yt921x_restore_regs(priv, regs, ARRAY_SIZE(regs));
+		return res;
+	case TC_ETS_DESTROY:
+		res = yt921x_ets_destroy(priv, port);
+		if (!res)
+			pp->ets_handle = 0;
+		return res;
+	case TC_ETS_STATS:
+	case TC_ETS_GRAFT:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int yt921x_tbf_queue(struct yt921x_port *pp, struct net_device *dev,
+			   u32 parent, u8 *qid)
+{
+	struct Qdisc *root = rtnl_dereference(dev->qdisc);
+	u8 queues;
+	int res;
+
+	if (!root || !root->handle || TC_H_MAJ(parent) != root->handle)
+		return -EOPNOTSUPP;
+	res = yt921x_qsch_queue_from_parent(parent, qid);
+	if (res)
+		return res;
+
+	/* MQPRIO class minors enumerate TX queues. ETS minors name bands,
+	 * which can select zero, one or many physical queues.
+	 */
+	if (pp->mqprio_users && !strcmp(root->ops->id, "mqprio"))
+		return *qid < dev->real_num_tx_queues ? 0 : -EINVAL;
+	if (root->handle != pp->ets_handle || strcmp(root->ops->id, "ets"))
+		return -EOPNOTSUPP;
+	queues = pp->ets_band_queues[*qid];
+	if (hweight8(queues) != 1)
+		return -EOPNOTSUPP;
+	*qid = __ffs(queues);
+	return 0;
+}
+
+static int yt921x_setup_tbf(struct yt921x_priv *priv, int port,
+			    struct tc_tbf_qopt_offload *qopt)
+{
+	struct yt921x_port *pp = &priv->ports[port];
+	struct yt921x_tbf_owner *owner = &pp->root_tbf;
+	bool root = qopt->parent == TC_H_ROOT;
+	u8 qid = 0;
+	int res;
+
+	if (!qopt->handle)
+		return -EINVAL;
+	if (qopt->command == TC_TBF_REPLACE) {
+		if (root) {
+			res = yt921x_tbf_add(priv, port, qopt);
+		} else {
+			struct net_device *dev = dsa_to_port(&priv->ds, port)->user;
+
+			if (!dev)
+				return -ENODEV;
+			res = yt921x_tbf_queue(pp, dev, qopt->parent, &qid);
+			if (res)
+				return res;
+			owner = &pp->queue_tbf[qid];
+			res = yt921x_qsch_tbf_add(priv, port, qid, qopt);
+		}
+		if (!res) {
+			owner->handle = qopt->handle;
+			owner->parent = qopt->parent;
+		}
+		return res;
+	}
+
+	/* A delayed destroy can arrive after the parent has disappeared. */
+	if (!root) {
+		for (qid = 0; qid < ARRAY_SIZE(pp->queue_tbf); qid++) {
+			owner = &pp->queue_tbf[qid];
+			if (owner->handle == qopt->handle && owner->parent == qopt->parent)
+				break;
+		}
+	}
+	if (owner->handle != qopt->handle || owner->parent != qopt->parent)
+		return qopt->command == TC_TBF_DESTROY ? 0 : -EOPNOTSUPP;
+	switch (qopt->command) {
+	case TC_TBF_DESTROY:
+		res = root ? yt921x_tbf_del(priv, port) :
+			     yt921x_qsch_tbf_del(priv, port, qid);
+		if (!res)
+			*owner = (struct yt921x_tbf_owner){};
+		return res;
+	case TC_TBF_GRAFT:
+	case TC_TBF_STATS:
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
 
 int
 yt921x_dsa_port_setup_tc(struct dsa_switch *ds, int port,
 			 enum tc_setup_type type, void *type_data)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	struct tc_ets_qopt_offload *ets;
-	struct tc_mqprio_qopt_offload *mqprio;
-	struct tc_tbf_qopt_offload *qopt;
-	u8 prio_qid_map[YT921X_PRIO_NUM];
-	u32 old_mcast;
-	u32 old_ucast;
 	int res = -EOPNOTSUPP;
 
+	if (!dsa_is_user_port(ds, port))
+		return -EOPNOTSUPP;
+
+	mutex_lock(&priv->reg_lock);
 	switch (type) {
 	case TC_SETUP_QDISC_MQPRIO:
-		if (!yt921x_mqprio_supported_port(ds, port))
-			return -EOPNOTSUPP;
-
-		mqprio = type_data;
-		if ((mqprio->flags & TC_MQPRIO_F_MODE) &&
-		    mqprio->mode != TC_MQPRIO_MODE_DCB)
-			return -EOPNOTSUPP;
-		if (mqprio->flags & (TC_MQPRIO_F_SHAPER |
-				     TC_MQPRIO_F_MIN_RATE |
-				     TC_MQPRIO_F_MAX_RATE))
-			return -EOPNOTSUPP;
-
-		res = yt921x_mqprio_build_prio_qid_map(mqprio, prio_qid_map);
-		if (res)
-			return res;
-
-		mutex_lock(&priv->reg_lock);
-		res = yt921x_reg_read(priv, YT921X_QOS_QUEUE_MAP_UCASTn(port),
-				      &old_ucast);
-		if (!res)
-			res = yt921x_reg_read(priv,
-					      YT921X_QOS_QUEUE_MAP_MCASTn(port),
-					      &old_mcast);
-		if (!res) {
-			res = yt921x_mqprio_apply(priv, port, prio_qid_map);
-			if (res) {
-				yt921x_reg_write(priv,
-						  YT921X_QOS_QUEUE_MAP_UCASTn(port),
-						  old_ucast);
-				yt921x_reg_write(priv,
-						  YT921X_QOS_QUEUE_MAP_MCASTn(port),
-						  old_mcast);
-			} else {
-				res = yt921x_mqprio_sched_apply(priv, port);
-				if (res) {
-					yt921x_reg_write(priv,
-							  YT921X_QOS_QUEUE_MAP_UCASTn(port),
-							  old_ucast);
-					yt921x_reg_write(priv,
-							  YT921X_QOS_QUEUE_MAP_MCASTn(port),
-							  old_mcast);
-				}
-			}
-		}
-		mutex_unlock(&priv->reg_lock);
-		if (!res)
-			mqprio->qopt.hw = TC_MQPRIO_HW_OFFLOAD_TCS;
+		if (yt921x_mqprio_supported_port(ds, port))
+			res = yt921x_setup_mqprio(priv, port, type_data);
 		break;
 	case TC_SETUP_QDISC_ETS:
-		if (!yt921x_ets_supported_port(ds, port))
-			return -EOPNOTSUPP;
-
-		ets = type_data;
-		res = yt921x_ets_validate(ets);
-		if (res)
-			return res;
-
-		mutex_lock(&priv->reg_lock);
-		switch (ets->command) {
-		case TC_ETS_REPLACE:
-			res = yt921x_ets_apply(priv, port, &ets->replace_params);
-			break;
-		case TC_ETS_DESTROY:
-			res = yt921x_ets_destroy(priv, port);
-			break;
-		case TC_ETS_STATS:
-		case TC_ETS_GRAFT:
-		default:
-			res = -EOPNOTSUPP;
-			break;
-		}
-		mutex_unlock(&priv->reg_lock);
+		if (yt921x_ets_supported_port(ds, port))
+			res = yt921x_setup_ets(priv, port, type_data);
 		break;
 	case TC_SETUP_QDISC_TBF:
-		if (!yt921x_tbf_supported_port(ds, port))
-			return -EOPNOTSUPP;
-
-		qopt = type_data;
-		mutex_lock(&priv->reg_lock);
-		switch (qopt->command) {
-		case TC_TBF_REPLACE:
-			if (qopt->parent == TC_H_ROOT) {
-				res = yt921x_tbf_add(priv, port, qopt);
-			} else {
-				u8 qid;
-
-				res = yt921x_qsch_queue_from_parent(qopt->parent, &qid);
-				if (!res)
-					res = yt921x_qsch_tbf_add(priv, port, qid, qopt);
-			}
-			break;
-		case TC_TBF_DESTROY:
-			if (qopt->parent == TC_H_ROOT) {
-				res = yt921x_tbf_del(priv, port);
-			} else {
-				u8 qid;
-
-				res = yt921x_qsch_queue_from_parent(qopt->parent, &qid);
-				if (!res)
-					res = yt921x_qsch_tbf_del(priv, port, qid);
-			}
-			break;
-		case TC_TBF_GRAFT:
-			if (qopt->parent == TC_H_ROOT) {
-				/* Root tbf detach tears down port shaper. */
-				if (!qopt->child_handle ||
-				    qopt->child_handle == TC_H_UNSPEC)
-					res = yt921x_tbf_del(priv, port);
-				else
-					res = 0;
-			} else {
-				u8 qid;
-
-				res = yt921x_qsch_queue_from_parent(qopt->parent, &qid);
-				if (res)
-					break;
-				if (!qopt->child_handle ||
-				    qopt->child_handle == TC_H_UNSPEC)
-					res = yt921x_qsch_tbf_del(priv, port, qid);
-				else
-					res = 0;
-			}
-			break;
-		case TC_TBF_STATS:
-			res = 0;
-			break;
-		default:
-			res = -EOPNOTSUPP;
-			break;
-		}
-		mutex_unlock(&priv->reg_lock);
+		if (yt921x_tbf_supported_port(ds, port))
+			res = yt921x_setup_tbf(priv, port, type_data);
 		break;
 	default:
+		mutex_unlock(&priv->reg_lock);
 		return -EOPNOTSUPP;
 	}
+	mutex_unlock(&priv->reg_lock);
 
 	if (res)
 		YT921X_RECORD_ERR(priv, qos_config_errors,
