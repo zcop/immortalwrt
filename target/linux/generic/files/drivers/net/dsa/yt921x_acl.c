@@ -366,6 +366,10 @@ yt921x_acl_parse_key(struct yt921x_priv *priv,
 		struct flow_match_tcp match;
 
 		flow_rule_match_tcp(rule, &match);
+		if (ntohs(match.mask->flags) & ~U8_MAX) {
+			NL_SET_ERR_MSG_MOD(extack, "Only the low eight TCP flags can be matched");
+			return 0;
+		}
 		want_tcp_flags = !!match.mask->flags;
 	}
 
@@ -1466,9 +1470,9 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 						   "Only user ports can be mirror destination");
 				return -EOPNOTSUPP;
 			}
-			if (mirror_seen && group[0].mirror_to_port != to_dp->index) {
+			if (mirror_seen) {
 				NL_SET_ERR_MSG_MOD(extack,
-						   "Multiple mirror destinations are not supported");
+						   "Multiple mirror actions are not supported");
 				return -EOPNOTSUPP;
 			}
 
@@ -1478,6 +1482,10 @@ yt921x_acl_parse_action(struct yt921x_acl_entry *group,
 			mirror_seen = true;
 			break;
 		case FLOW_ACTION_PRIORITY:
+			if (action[0] & YT921X_ACL_ACTa_PRIO_EN) {
+				NL_SET_ERR_MSG_MOD(extack, "Only one priority action is supported");
+				return -EOPNOTSUPP;
+			}
 			if (act->priority >= YT921X_PRIO_NUM) {
 				NL_SET_ERR_MSG_MOD(extack,
 						   "Priority value is too high");
@@ -1733,7 +1741,7 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 	if (!size) {
 		YT921X_RECORD_ERR(priv, acl_parse_errors,
 				  YT921X_TELEM_STAGE_ACL_PARSE, -EOPNOTSUPP,
-				  port, ports_mask, ingress, cls->cookie);
+				  port, ports_mask, ingress, 0);
 		return 0;
 	}
 
@@ -1741,7 +1749,7 @@ yt921x_acl_parse(struct yt921x_acl_entry *group, u16 ports_mask,
 	if (res) {
 		YT921X_RECORD_ERR(priv, acl_parse_errors,
 				  YT921X_TELEM_STAGE_ACL_PARSE, res,
-				  port, ports_mask, ingress, cls->cookie);
+				  port, ports_mask, ingress, 0);
 		return 0;
 	}
 
@@ -1829,19 +1837,12 @@ yt921x_acl_commit(struct yt921x_priv *priv, unsigned int blkid, u8 ents_mask,
 	for_each_set_bit(i, &mask, YT921X_ACL_ENT_PER_BLK) {
 		unsigned int e = i + YT921X_ACL_ENT_PER_BLK * blkid;
 
-		if (entries[i].action[0] & YT921X_ACL_ACTa_FLOW_STATS_EN)
-			pr_info("yt921x acl commit blk=%u ent=%lu reg=0x%x act=%08x/%08x/%08x cookie=%lx flow_id=%u\n",
-				blkid, i, YT921X_ACLn_ACT(e),
-				entries[i].action[0], entries[i].action[1],
-				entries[i].action[2], entries[i].cookie,
-				entries[i].flow_stats_id);
-
 		res = yt921x_reg96_write(priv, YT921X_ACLn_ACT(e),
 					 entries[i].action);
 		if (res) {
 			YT921X_RECORD_ERR(priv, acl_commit_errors,
 					  YT921X_TELEM_STAGE_ACL_COMMIT, res, -1,
-					  YT921X_ACLn_ACT(e), e, entries[i].cookie);
+					  YT921X_ACLn_ACT(e), e, 0);
 			return res;
 		}
 	}
@@ -1956,7 +1957,7 @@ yt921x_acl_del(struct yt921x_priv *priv, int port, unsigned long cookie,
 		if (clear_res)
 			YT921X_RECORD_ERR(priv, acl_commit_errors,
 					  YT921X_TELEM_STAGE_ACL_COMMIT,
-					  clear_res, -1, meter_id, 0, cookie);
+					  clear_res, -1, meter_id, 0, 0);
 	}
 
 	if ((backup[offset].action[0] & YT921X_ACL_ACTa_FLOW_STATS_EN) &&
@@ -1969,7 +1970,7 @@ yt921x_acl_del(struct yt921x_priv *priv, int port, unsigned long cookie,
 					  YT921X_TELEM_STAGE_ACL_COMMIT,
 					  clear_res, -1,
 					  YT921X_FLOWSTATn_CTRL(flow_stats_id),
-					  flow_stats_id, cookie);
+					  flow_stats_id, 0);
 	}
 
 	return 0;
@@ -2312,9 +2313,6 @@ yt921x_dsa_cls_flower_add(struct dsa_switch *ds, int port,
 	group[0].action[0] &= ~YT921X_ACL_ACTa_FLOW_STATS_PTR;
 	group[0].action[0] |= FIELD_PREP(YT921X_ACL_ACTa_FLOW_STATS_PTR,
 					 group[0].flow_stats_id);
-	pr_info("yt921x acl add cookie=%lx act=%08x/%08x/%08x flow_id=%u\n",
-		cls->cookie, group[0].action[0], group[0].action[1],
-		group[0].action[2], group[0].flow_stats_id);
 
 	flow_action_for_each(i, act, &rule->action) {
 		if (act->id == FLOW_ACTION_ACCEPT || act->id == FLOW_ACTION_DROP ||
@@ -2469,9 +2467,12 @@ yt921x_mirror_add(struct yt921x_priv *priv, int port, bool ingress,
 		return -EBUSY;
 	}
 
-	/* other mirror tasks & different dst port -> conflict */
-	if ((val & ~srcs & (YT921X_MIRROR_EGR_PORTS_M |
-			    YT921X_MIRROR_IGR_PORTS_M)) &&
+	/* DSA deletes by source and direction, without a filter cookie. */
+	if (val & srcs) {
+		NL_SET_ERR_MSG_MOD(extack, "This port direction already has a mirror");
+		return -EBUSY;
+	}
+	if ((val & (YT921X_MIRROR_EGR_PORTS_M | YT921X_MIRROR_IGR_PORTS_M)) &&
 	    (val & YT921X_MIRROR_PORT_M) != dst) {
 		NL_SET_ERR_MSG_MOD(extack,
 				   "Sniffer port is already configured, delete existing rules & retry");
