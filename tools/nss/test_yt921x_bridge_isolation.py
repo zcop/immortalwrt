@@ -35,7 +35,7 @@ static int yt921x_8021q_standalone(struct yt921x_priv*p,int port){assert(p->reg_
 static int yt921x_bridge_leave(struct yt921x_priv*p,int port){int r=yt921x_8021q_standalone(p,port);return r?r:yt921x_isolate(p,port);}
 static void dsa_tag_8021q_bridge_leave(struct dsa_switch*d,int port,struct dsa_bridge b){(void)d;(void)port;(void)b;tag_leave++;}
 static int yt921x_refresh_flood_masks_locked(struct yt921x_priv*p){assert(p->reg_lock==1);flood++;return 0;}
-static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv*p){assert(p->reg_lock==1);mrouter++;return 0;}
+static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv*p){assert(p->reg_lock==1);mrouter++;return yt921x_refresh_flood_masks_locked(p);}
 static void yt921x_8021q_fault(struct yt921x_priv*p,int port){(void)port;assert(p->reg_lock==1);fault++;}
 '''
 T=r'''
@@ -46,7 +46,8 @@ int main(void){struct yt921x_priv p;struct dsa_bridge b={0};
  reset(&p);standalone_error=-EIO;yt921x_dsa_port_bridge_leave(&p.ds,1,b);assert(!calls&&!flood&&!mrouter&&fault==1&&!p.reg_lock);
  reset(&p);fail_call=2;yt921x_dsa_port_bridge_leave(&p.ds,1,b);assert(calls==2&&!flood&&!mrouter&&fault==1&&!p.reg_lock);
  reset(&p);yt921x_dsa_port_bridge_leave(&p.ds,8,b);assert(!calls&&!flood&&!tag_leave&&!p.reg_lock);
- assert(pruned == 4);
+ reset(&p);p.tag_8021q=false;standalone_error=-EIO;yt921x_dsa_port_bridge_leave(&p.ds,1,b);assert(!calls&&!flood&&fault==1&&!p.reg_lock);
+ assert(pruned == 5);
  puts("PASS bridge leave prunes multicast, isolates former peers and preserves CPU bits");return 0;}
 '''
 def main():

@@ -33,6 +33,13 @@ for name in ['yt921x_vlan_fid_for_vid', 'yt921x_vlan_aware_set',
     match = re.search(r'^(?:static )?(?:int|u16|void)\s+' + name + r'\(.*?^\}', common, re.M | re.S)
     assert match, name
     functions.append(match.group(0))
+bridge_code = common[common.index("struct yt921x_bridge_backup {"):common.index("int yt921x_dsa_port_mrouter(")]
+for name in ['yt921x_l2_fdb_aging_port_en_set', 'yt921x_port_isolation_set',
+             'yt921x_bridge_block_mask', 'yt921x_userport_bridge',
+             'yt921x_bridge', 'yt921x_bridge_join']:
+    match = re.search(r'^(?:static )?(?:int|u32)\s+' + name + r'\(.*?^\}', common, re.M | re.S)
+    assert match, name
+    functions.append(match.group(0))
 debugfs = (DRIVER / 'yt921x_debugfs.c').read_text()
 fid_mode = re.search(r'^static int yt921x_proc_apply_vlan_fid_mode\(.*?^\}', debugfs, re.M | re.S)
 assert fid_mode
@@ -87,6 +94,8 @@ struct switchdev_obj_port_vlan {
  struct { struct net_device *orig_dev; } obj;
  u16 vid, flags;
 };
+struct yt921x_port { bool mrouter, isolated, hairpin, ucast_flood, mcast_flood, bcast_flood; };
+struct switchdev_brport_flags { unsigned long mask,val; };
 struct yt921x_priv {
  struct dsa_switch ds;
  struct yt921x_qinq_mc *qinq_mc;
@@ -99,7 +108,8 @@ struct yt921x_priv {
  u16 direct_vlan_members[4096], direct_vlan_count[11];
  u8 vlan_fid_mode;
  u16 vlan_svl_fid;
- struct { bool mrouter, isolated, hairpin; } ports[11];
+ u16 flood_unk_ucast_base_mask, flood_mcast_base_mask, flood_bcast_base_mask, flood_storm_mask;
+ struct yt921x_port ports[11];
 };
 #define YT921X_VLAN_FID_MODE_SVL 1
 typedef u32 __be32;
@@ -122,6 +132,12 @@ static __be32 withdrawn;
 #define dsa_is_cpu_port(ds,p) ((p) == 4 || (p) == 8)
 #define BR_ISOLATED 1
 #define BR_HAIRPIN_MODE 2
+#define BR_LEARNING 4
+#define BR_FLOOD 8
+#define BR_MCAST_FLOOD 16
+#define BR_BCAST_FLOOD 32
+#define for_each_set_bit(i,p,n) for((i)=0;(i)<(n);(i)++) if (*(p)&BIT(i))
+#define yt921x_user_ports_mask(ds) 15
 #define dsa_port_to_bridge_port(dp) ((dp)->user)
 #define br_port_flag_is_set(dev,flag) ((dev) && ((dev)->brflags & (flag)))
 #define netif_is_bridge_port(dev) ((dev) && (dev)->bridge_port)
@@ -179,7 +195,6 @@ static int yt921x_reg96_write(struct yt921x_priv *p,u32 r,const u32 *v) {
 }
 static u32 yt921x_non_cpu_port_mask(struct yt921x_priv *p) { return 0x7ff & ~p->cpu_ports_mask; }
 static bool yt921x_is_secondary_cpu_port(struct yt921x_priv *p,int port) { return port==p->secondary_cpu_port; }
-static int yt921x_port_isolation_set(struct yt921x_priv *p,int port,u32 mask) { return 0; }
 static int last_flush_static;
 static int yt921x_fdb_flush_port(struct yt921x_priv *p,int port,bool all) {
  last_flush_static=all;
@@ -189,7 +204,7 @@ static int yt921x_fdb_flush_port(struct yt921x_priv *p,int port,bool all) {
 int yt921x_8021q_filtering(struct yt921x_priv *priv, int port, bool enable, struct netlink_ext_ack *extack);
 int yt921x_8021q_standalone(struct yt921x_priv *priv, int port);
 void yt921x_8021q_fault(struct yt921x_priv *priv, int port);
-static int yt921x_refresh_flood_masks_locked(struct yt921x_priv *priv);
+int yt921x_refresh_flood_masks_locked(struct yt921x_priv *priv);
 static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv);
 static int yt921x_bridge_leave(struct yt921x_priv *priv,int port);
 static void dsa_tag_8021q_bridge_leave(struct dsa_switch *ds,int port,struct dsa_bridge bridge);
@@ -202,12 +217,12 @@ static int dsa_tag_8021q_bridge_join(struct dsa_switch *ds,int port,struct dsa_b
  return yt921x_tag_8021q_vlan_add(ds,port,dsa_tag_8021q_bridge_vid(bridge.num),BRIDGE_VLAN_INFO_PVID|BRIDGE_VLAN_INFO_UNTAGGED);
 }
 static void dsa_tag_8021q_bridge_leave(struct dsa_switch *ds,int port,struct dsa_bridge bridge) {bridge_leave_calls++;}
-static u32 yt921x_dsa_bridge_ports(struct dsa_switch *ds,const struct net_device *bdev) {return BIT(0);}
-static int yt921x_bridge_join(struct yt921x_priv *priv,int port,u16 mask) {return 0;}
+static u32 yt921x_dsa_bridge_ports(struct dsa_switch *ds,const struct net_device *bdev) {return BIT(0)|BIT(1);}
 static int yt921x_bridge_leave(struct yt921x_priv *priv,int port) {return 0;}
-static int yt921x_refresh_flood_masks_locked(struct yt921x_priv *priv) {return 0;}
 static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv) {return 0;}
 '''
+join_stubs += core[core.index('int yt921x_apply_flood_filters_locked('):core.index('/* Some registers, like VLANn_CTRL')]
+join_stubs += bridge_code
 tests = r'''
 static struct yt921x_priv priv;
 static struct net_device brdev[2];
@@ -293,7 +308,36 @@ static void test_standard_vlan(void) {
  assert(yt921x_standard_vlan_update(&priv,0,&v,true)==-EIO);
  puts("PASS standard VLAN membership, PVID rollback, retry and quarantine");
 }
+static void test_bridge_rollback(void) {
+ struct switchdev_brport_flags flags = {BR_ISOLATED|BR_HAIRPIN_MODE|BR_LEARNING|BR_FLOOD,
+                                         BR_ISOLATED|BR_HAIRPIN_MODE|BR_LEARNING|BR_FLOOD};
+ struct dsa_bridge bridge = {&brdev[0],2};
+ bool tx=false;
+ for(int join=0;join<=1;join++) {
+  for(int fail=1;fail<=(join ? 7 : 8);fail++) {
+   reset();userdev[0].brflags=BR_ISOLATED|BR_HAIRPIN_MODE;
+   registers[YT921X_PORTn_LEARN(0)/4]=YT921X_PORT_LEARN_DIS;
+   registers[YT921X_PORTn_ISOLATION(1)/4]=0x1234;
+   priv.flood_bcast_base_mask=0x123;
+   fail_write=fail;
+   int res=join ? yt921x_dsa_port_bridge_join(&priv.ds,0,bridge,&tx,NULL) :
+                  yt921x_dsa_port_bridge_flags(&priv.ds,0,flags,NULL);
+   assert(res==-EIO && !priv.bridge_vlan_fault[0]);
+   assert(!priv.ports[0].isolated && !priv.ports[0].hairpin && !priv.ports[0].ucast_flood);
+   assert(registers[YT921X_PORTn_LEARN(0)/4]==YT921X_PORT_LEARN_DIS);
+   assert(!registers[YT921X_L2_FDB_AGING_PORT_EN/4]);
+   assert(!registers[YT921X_PORTn_ISOLATION(0)/4]);
+   assert(registers[YT921X_PORTn_ISOLATION(1)/4]==0x1234);
+   assert(priv.flood_bcast_base_mask==0x123 && !registers[YT921X_FILTER_UNK_UCAST/4]);
+   assert(!registers[YT921X_FILTER_UNK_MCAST/4] && !registers[YT921X_FILTER_MCAST/4]);
+   assert(!yt921x_dsa_port_bridge_flags(&priv.ds,0,flags,NULL));
+   assert(priv.ports[0].isolated && priv.ports[0].hairpin && priv.ports[0].ucast_flood);
+  }
+ }
+ puts("PASS bridge join, learning, isolation and flood rollback");
+}
 int main(void) {
+ test_bridge_rollback();
  test_standard_vlan();
  {
   struct yt921x_qinq_mc backend = { .priv = &priv };

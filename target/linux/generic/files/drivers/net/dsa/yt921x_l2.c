@@ -1826,12 +1826,73 @@ static int yt921x_sync_mrouter_masks_locked(struct yt921x_priv *priv)
 	return yt921x_refresh_flood_masks_locked(priv);
 }
 
+struct yt921x_bridge_backup {
+	struct yt921x_reg_backup regs[YT921X_PORT_NUM + 6];
+	unsigned int count;
+	bool isolated, hairpin;
+	bool ucast, mcast, bcast;
+	u16 ucast_base, mcast_base, bcast_base;
+};
+
 static int
-yt921x_bridge_flags(struct yt921x_priv *priv, int port,
-		    struct switchdev_brport_flags flags)
+yt921x_bridge_save(struct yt921x_priv *priv, int port, unsigned long flags,
+		    u16 peers, struct yt921x_bridge_backup *old)
 {
 	struct yt921x_port *pp = &priv->ports[port];
-	bool do_flush;
+	struct yt921x_reg_backup *regs = old->regs;
+	unsigned int n = 0;
+
+	if (priv->bridge_vlan_fault[port])
+		return -EIO;
+	old->isolated = pp->isolated;
+	old->hairpin = pp->hairpin;
+	old->ucast = pp->ucast_flood;
+	old->mcast = pp->mcast_flood;
+	old->bcast = pp->bcast_flood;
+	old->ucast_base = priv->flood_unk_ucast_base_mask;
+	old->mcast_base = priv->flood_mcast_base_mask;
+	old->bcast_base = priv->flood_bcast_base_mask;
+
+	if (flags & BR_LEARNING) {
+		regs[n++].reg = YT921X_PORTn_LEARN(port);
+		regs[n++].reg = YT921X_L2_FDB_AGING_PORT_EN;
+	}
+	for (int i = 0; i < YT921X_PORT_NUM; i++)
+		if (peers & ~priv->cpu_ports_mask & BIT(i))
+			regs[n++].reg = YT921X_PORTn_ISOLATION(i);
+	if (flags & (BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)) {
+		regs[n++].reg = YT921X_FILTER_UNK_UCAST;
+		regs[n++].reg = YT921X_FILTER_UNK_MCAST;
+		regs[n++].reg = YT921X_FILTER_MCAST;
+		regs[n++].reg = YT921X_FILTER_BCAST;
+	}
+	old->count = n;
+	return yt921x_save_regs(priv, regs, n);
+}
+
+static void
+yt921x_bridge_restore(struct yt921x_priv *priv, int port,
+		       const struct yt921x_bridge_backup *old)
+{
+	struct yt921x_port *pp = &priv->ports[port];
+
+	pp->isolated = old->isolated;
+	pp->hairpin = old->hairpin;
+	pp->ucast_flood = old->ucast;
+	pp->mcast_flood = old->mcast;
+	pp->bcast_flood = old->bcast;
+	priv->flood_unk_ucast_base_mask = old->ucast_base;
+	priv->flood_mcast_base_mask = old->mcast_base;
+	priv->flood_bcast_base_mask = old->bcast_base;
+	if (yt921x_restore_regs(priv, old->regs, old->count))
+		yt921x_8021q_fault(priv, port);
+}
+
+static int
+yt921x_bridge_flags(struct yt921x_priv *priv, int port,
+		    struct switchdev_brport_flags flags, u16 peers)
+{
+	struct yt921x_port *pp = &priv->ports[port];
 	u32 mask;
 	int res;
 
@@ -1855,39 +1916,20 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		}
 	}
 
-	do_flush = false;
-	if (flags.mask & BR_HAIRPIN_MODE) {
+	if (flags.mask & BR_HAIRPIN_MODE)
 		pp->hairpin = flags.val & BR_HAIRPIN_MODE;
-		do_flush = true;
-	}
 	if (flags.mask & BR_ISOLATED) {
 		if (flags.val & BR_ISOLATED)
 			yt921x_qinq_mc_prune_port(priv, port);
 		pp->isolated = flags.val & BR_ISOLATED;
-		do_flush = true;
 	}
-	if (do_flush) {
-		struct dsa_switch *ds = &priv->ds;
-		struct dsa_port *dp = dsa_to_port(ds, port);
-		struct net_device *bdev;
-
-		bdev = dsa_port_bridge_dev_get(dp);
-		if (bdev) {
-			u32 ports_mask;
-
-			ports_mask = yt921x_dsa_bridge_ports(ds, bdev);
-			ports_mask |= priv->cpu_ports_mask;
-			res = yt921x_bridge(priv, ports_mask);
-			if (res)
-				return res;
-		}
+	if (peers) {
+		res = yt921x_bridge(priv, peers | priv->cpu_ports_mask);
+		if (res)
+			return res;
 	}
 
 	if (flags.mask & (BR_FLOOD | BR_MCAST_FLOOD | BR_BCAST_FLOOD)) {
-		bool ucast = pp->ucast_flood;
-		bool mcast = pp->mcast_flood;
-		bool bcast = pp->bcast_flood;
-
 		if (flags.mask & BR_FLOOD)
 			pp->ucast_flood = flags.val & BR_FLOOD;
 		if (flags.mask & BR_MCAST_FLOOD)
@@ -1895,15 +1937,7 @@ yt921x_bridge_flags(struct yt921x_priv *priv, int port,
 		if (flags.mask & BR_BCAST_FLOOD)
 			pp->bcast_flood = flags.val & BR_BCAST_FLOOD;
 
-		res = yt921x_refresh_flood_masks_locked(priv);
-		if (res) {
-			pp->ucast_flood = ucast;
-			pp->mcast_flood = mcast;
-			pp->bcast_flood = bcast;
-			/* Rebuild the cached masks and repair partial writes. */
-			yt921x_refresh_flood_masks_locked(priv);
-			return res;
-		}
+		return yt921x_refresh_flood_masks_locked(priv);
 	}
 
 	return 0;
@@ -1929,15 +1963,25 @@ yt921x_dsa_port_bridge_flags(struct dsa_switch *ds, int port,
 			     struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	struct yt921x_bridge_backup old;
+	struct net_device *bdev;
+	u16 peers = 0;
 	int res;
-
-	(void)extack;
 
 	if (dsa_is_cpu_port(ds, port))
 		return 0;
 
+	bdev = dsa_port_bridge_dev_get(dsa_to_port(ds, port));
+	if (bdev && (flags.mask & (BR_HAIRPIN_MODE | BR_ISOLATED)))
+		peers = yt921x_dsa_bridge_ports(ds, bdev);
+
 	mutex_lock(&priv->reg_lock);
-	res = yt921x_bridge_flags(priv, port, flags);
+	res = yt921x_bridge_save(priv, port, flags.mask, peers, &old);
+	if (!res) {
+		res = yt921x_bridge_flags(priv, port, flags, peers);
+		if (res)
+			yt921x_bridge_restore(priv, port, &old);
+	}
 	mutex_unlock(&priv->reg_lock);
 
 	return res;
@@ -1999,7 +2043,7 @@ yt921x_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 		priv->ports[port].mrouter = false;
 		res = yt921x_sync_mrouter_masks_locked(priv);
 	}
-	if (res && priv->tag_8021q)
+	if (res)
 		yt921x_8021q_fault(priv, port);
 	mutex_unlock(&priv->reg_lock);
 
@@ -2014,6 +2058,7 @@ yt921x_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 			    struct netlink_ext_ack *extack)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
+	struct yt921x_bridge_backup old;
 	struct net_device *brport;
 	u16 ports_mask;
 	int res;
@@ -2058,6 +2103,10 @@ yt921x_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 
 	brport = dsa_port_to_bridge_port(dsa_to_port(ds, port));
 	mutex_lock(&priv->reg_lock);
+	res = yt921x_bridge_save(priv, port, BR_LEARNING | BR_FLOOD, ports_mask, &old);
+	if (res)
+		goto out;
+
 	priv->ports[port].isolated = br_port_flag_is_set(brport, BR_ISOLATED);
 	priv->ports[port].hairpin = br_port_flag_is_set(brport, BR_HAIRPIN_MODE);
 	if (priv->qinq)
@@ -2075,7 +2124,10 @@ yt921x_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 					   br_vlan_enabled(bridge.dev), extack);
 	if (!res)
 		res = yt921x_refresh_flood_masks_locked(priv);
-	if (res && priv->tag_8021q)
+	if (res)
+		yt921x_bridge_restore(priv, port, &old);
+out:
+	if (res && priv->tag_8021q && !priv->bridge_vlan_fault[port])
 		yt921x_8021q_fault(priv, port);
 	mutex_unlock(&priv->reg_lock);
 	if (res && priv->tag_8021q)
