@@ -1,0 +1,120 @@
+Qualify routed IPv4 multicast using the exact bridge VLAN of the output VIF.
+
+--- a/ecm_interface.c
++++ b/ecm_interface.c
+@@ -4399,6 +4399,9 @@
+ 	 * as input for this.
+ 	 */
+ 	for (if_index = 0, valid_if = 0; if_index < max_if; if_index++) {
++		u32 mc_dst_if_index[ECM_DB_MULTICAST_IF_MAX];
++		bool qinq_vlan = false;
++
+ 		dst_if_index = ecm_db_multicast_if_first_get_at_index(dst_if_index_base, if_index);
+ 		if (*dst_if_index == ECM_INTERFACE_LOOPBACK_DEV_INDEX) {
+ 			continue;
+@@ -4433,16 +4436,29 @@
+ 		}
+ 
+ 		dest_dev_type = dest_dev->type;
+-		if (ecm_front_end_is_bridge_device(dest_dev)
++		/* Resolve the VLAN VIF to its actual bridge receivers. */
++		if (is_vlan_dev(dest_dev) && ECM_IP_ADDR_IS_V4(packet_src_addr) &&
++		    feci->accel_engine == ECM_FRONT_END_ENGINE_NSS) {
++			struct net_device *bridge;
++			u16 vid;
++
++			rcu_read_lock();
++			qinq_vlan = dsa_qinq_ipv4_mc_output(dest_dev, &bridge, &vid);
++			if (qinq_vlan)
++				if_num = br_qinq_ipv4_mc_members_vlan(bridge,
++					htonl(packet_dest_addr[0]), vid, mc_dst_if_index,
++					ARRAY_SIZE(mc_dst_if_index));
++			rcu_read_unlock();
++		}
++		if (qinq_vlan || ecm_front_end_is_bridge_device(dest_dev)
+ #ifdef ECM_INTERFACE_OVS_BRIDGE_ENABLE
+ 			|| ecm_front_end_is_ovs_bridge_device(dest_dev)
+ #endif
+ 		   ) {
+ 			struct net_device *mc_br_slave_dev = NULL;
+ 			uint32_t mc_max_dst = ECM_DB_MULTICAST_IF_MAX;
+-			uint32_t mc_dst_if_index[ECM_DB_MULTICAST_IF_MAX];
+-
+-			if (ECM_IP_ADDR_IS_V4(packet_src_addr)) {
++
++			if (!qinq_vlan && ECM_IP_ADDR_IS_V4(packet_src_addr)) {
+ 				if_num = -EOPNOTSUPP;
+ 				if (feci->accel_engine == ECM_FRONT_END_ENGINE_NSS) {
+ 					rcu_read_lock();
+@@ -4454,7 +4470,7 @@
+ 				}
+ 				if (if_num <= 0)
+ 					if_num = mc_bridge_ipv4_get_if(dest_dev, htonl((packet_src_addr[0])), htonl(packet_dest_addr[0]), mc_max_dst, mc_dst_if_index);
+-			} else {
++			} else if (!qinq_vlan) {
+ #ifdef ECM_IPV6_ENABLE
+ 				struct in6_addr origin6;
+ 				struct in6_addr group6;
+--- a/frontends/nss/ecm_nss_multicast_ipv4.c
++++ b/frontends/nss/ecm_nss_multicast_ipv4.c
+@@ -943,8 +943,9 @@
+ 	struct ecm_db_connection_instance *ci = feci->ci;
+ 	struct nss_ipv4_mc_if_rule *out;
+ 	struct dsa_qinq_ipv4_mc_path path = {};
+-	u32 dst[ECM_DB_MULTICAST_IF_MAX], br_index, ingress_vlan[2];
+-	struct net_device *src, *br;
++	u32 dst[ECM_DB_MULTICAST_IF_MAX], out_index, ingress_vlan[2];
++	struct net_device *src, *egress, *br;
++	u16 vid;
+ 	struct dsa_switch *ds;
+ 	__be32 origin, group;
+ 	ip_addr_t ip;
+@@ -960,24 +961,24 @@
+ 	origin = htonl(ip[0]);
+ 	ecm_db_connection_address_get(ci, ECM_DB_OBJ_DIR_TO, ip);
+ 	group = htonl(ip[0]);
+-	if (ipmr_qinq_ipv4_mc_route(&init_net, origin, group, skb->skb_iif, &br_index))
++	if (ipmr_qinq_ipv4_mc_route(&init_net, origin, group, skb->skb_iif, &out_index))
+ 		return false;
+ 
+ 	rcu_read_lock();
+ 	if (!ecm_nss_qinq_mc_bridge_policy_supported())
+ 		goto out_unlock;
+ 	src = dev_get_by_index_rcu(&init_net, skb->skb_iif);
+-	br = dev_get_by_index_rcu(&init_net, br_index);
+-	if (!br)
++	egress = dev_get_by_index_rcu(&init_net, out_index);
++	if (!egress)
+ 		goto out_unlock;
+ 	src_if = ecm_nss_qinq_mc_ingress(src, ingress_vlan);
+ 	if (src_if < 0)
+ 		goto out_unlock;
+-	ds = dsa_qinq_ipv4_mc_bridge(br);
++	ds = dsa_qinq_ipv4_mc_output(egress, &br, &vid);
+ 	if (!ds)
+ 		goto out_unlock;
+-	count = br_qinq_ipv4_mc_members(br, group, dst, ARRAY_SIZE(dst));
+-	if (count <= 0 || !ds->ops->qinq_ipv4_mc_path(ds, br, group, dst, count, &path))
++	count = br_qinq_ipv4_mc_members_vlan(br, group, vid, dst, ARRAY_SIZE(dst));
++	if (count <= 0 || !ds->ops->qinq_ipv4_mc_path(ds, egress, group, dst, count, &path))
+ 		goto out_unlock;
+ 	dst_if = ecm_nss_qinq_mc_physical_if(path.conduit);
+ 	if (dst_if < 0 || src_if == dst_if)
+@@ -995,7 +996,7 @@
+ 		rule->valid_flags |= NSS_IPV4_MC_RULE_CREATE_FLAG_INGRESS_VLAN_VALID;
+ 	rule->if_count = 1;
+ 	out->if_num = dst_if;
+-	out->if_mtu = READ_ONCE(br->mtu);
++	out->if_mtu = READ_ONCE(egress->mtu);
+ 	out->xlate_src_ip = ntohl(origin);
+ 	out->xlate_src_ident = ecm_db_connection_port_get(ci, ECM_DB_OBJ_DIR_FROM);
+ 	out->rule_flags = NSS_IPV4_MC_RULE_CREATE_IF_FLAG_ROUTED_FLOW |
+@@ -1003,7 +1004,7 @@
+ 	out->valid_flags = NSS_IPV4_MC_RULE_CREATE_IF_FLAG_VLAN_VALID;
+ 	out->egress_vlan_tag[0] = path.vlan[0];
+ 	out->egress_vlan_tag[1] = path.vlan[1];
+-	ether_addr_copy((u8 *)out->if_mac, br->dev_addr);
++	ether_addr_copy((u8 *)out->if_mac, egress->dev_addr);
+ out_unlock:
+ 	rcu_read_unlock();
+ 	return ok;

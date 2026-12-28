@@ -1,0 +1,230 @@
+Resolve one tagged multicast route via the corresponding bridge VLAN.
+
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -82,8 +82,8 @@
+ int br_qinq_mc_register(struct notifier_block *nb);
+ void br_qinq_mc_unregister(struct notifier_block *nb);
+ void br_qinq_mc_notify(enum br_qinq_mc_event event, __be32 group);
+-int br_qinq_ipv4_mc_members(struct net_device *dev, __be32 group, u32 *ports,
+-			    unsigned int limit);
++int br_qinq_ipv4_mc_members_vlan(struct net_device *dev, __be32 group, u16 vid,
++				u32 *ports, unsigned int limit);
+ #else
+ static inline int br_qinq_mc_register(struct notifier_block *nb)
+ {
+@@ -93,12 +93,18 @@
+ static inline void br_qinq_mc_unregister(struct notifier_block *nb) { }
+ static inline void br_qinq_mc_notify(enum br_qinq_mc_event event, __be32 group) { }
+ 
++static inline int br_qinq_ipv4_mc_members_vlan(struct net_device *dev, __be32 group,
++					       u16 vid, u32 *ports, unsigned int limit)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
+ static inline int br_qinq_ipv4_mc_members(struct net_device *dev, __be32 group,
+ 					  u32 *ports, unsigned int limit)
+ {
+-	return -EOPNOTSUPP;
+-}
+-#endif
++	return br_qinq_ipv4_mc_members_vlan(dev, group, 0, ports, limit);
++}
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_IGMP_SNOOPING)
+ int br_multicast_list_adjacent(struct net_device *dev,
+--- a/include/linux/dsa/qinq_mcast.h
++++ b/include/linux/dsa/qinq_mcast.h
+@@ -2,6 +2,8 @@
+ #ifndef _LINUX_DSA_QINQ_MCAST_H
+ #define _LINUX_DSA_QINQ_MCAST_H
+ 
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
+ #include <net/dsa.h>
+ 
+ /* Both helpers are called under RCU. The backend validates the bridge and
+@@ -41,4 +43,47 @@
+ 	return ds;
+ }
+ 
++/* The Linux multicast VIF is either a native bridge or its exact 802.1Q
++ * upper. This helper and its consumers run under RCU.
++ */
++static inline struct net_device *dsa_qinq_ipv4_mc_output_bridge(struct net_device *out,
++								u16 *vid)
++{
++	struct net_device *br = out;
++	u16 proto;
++
++	*vid = 0;
++	if (!netif_running(out))
++		return NULL;
++	if (is_vlan_dev(out)) {
++		br = vlan_dev_real_dev(out);
++		*vid = vlan_dev_vlan_id(out);
++		if (!*vid || *vid >= VLAN_VID_MASK ||
++		    vlan_dev_vlan_proto(out) != htons(ETH_P_8021Q) ||
++		    netdev_master_upper_dev_get_rcu(out) ||
++		    __vlan_find_dev_deep_rcu(br, htons(ETH_P_8021Q), *vid) != out)
++			return NULL;
++	}
++	if (!netif_is_bridge_master(br) || br_vlan_enabled(br) != !!*vid)
++		return NULL;
++	if (*vid && (br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
++		     br_mst_enabled(br)))
++		return NULL;
++	return br;
++}
++
++static inline struct dsa_switch *dsa_qinq_ipv4_mc_output(struct net_device *out,
++							struct net_device **br, u16 *vid)
++{
++	struct dsa_switch *ds;
++
++	*br = dsa_qinq_ipv4_mc_output_bridge(out, vid);
++	if (!*br)
++		return NULL;
++	ds = dsa_qinq_ipv4_mc_bridge(*br);
++	if (ds && *vid && ds->dst->tag_ops->proto != DSA_TAG_PROTO_YT921X_QINQ)
++		return NULL;
++	return ds;
++}
++
+ #endif /* _LINUX_DSA_QINQ_MCAST_H */
+--- a/include/net/dsa.h
++++ b/include/net/dsa.h
+@@ -1128,10 +1128,10 @@
+ 	/*
+ 	 * Multicast database
+ 	 */
+-	/* Return the installed wire path for exactly these receivers.
++	/* Return the installed wire path for these receivers on the Linux VIF.
+ 	 * Called under RCU; drivers must not sleep or program hardware here.
+ 	 */
+-	bool	(*qinq_ipv4_mc_path)(struct dsa_switch *ds, struct net_device *br,
++	bool	(*qinq_ipv4_mc_path)(struct dsa_switch *ds, struct net_device *out,
+ 				     __be32 group, const u32 *ifindices,
+ 				     unsigned int count, struct dsa_qinq_ipv4_mc_path *path);
+ 	int	(*port_mdb_add)(struct dsa_switch *ds, int port,
+--- a/net/bridge/br_multicast.c
++++ b/net/bridge/br_multicast.c
+@@ -3397,8 +3397,12 @@
+ static void br_ip4_multicast_add_router(struct net_bridge_mcast *brmctx,
+ 					struct net_bridge_mcast_port *pmctx)
+ {
++	bool new_router = brmctx->vlan && hlist_unhashed(&pmctx->ip4_rlist);
++
+ 	br_multicast_add_router(brmctx, pmctx, &pmctx->ip4_rlist,
+ 				&brmctx->ip4_mc_router_list);
++	if (new_router)
++		br_qinq_mc_notify(BR_QINQ_MC_POLICY, 0);
+ }
+ 
+ /* Add port to router_list
+@@ -4407,6 +4411,7 @@
+ 		return 0;
+ 
+ 	br_opt_toggle(br, BROPT_MCAST_VLAN_SNOOPING_ENABLED, on);
++	br_qinq_mc_notify(BR_QINQ_MC_POLICY, 0);
+ 
+ 	/* disable/enable non-vlan mcast contexts based on vlan snooping */
+ 	if (on)
+@@ -4437,6 +4442,7 @@
+ 		return false;
+ 
+ 	vlan->priv_flags ^= BR_VLFLAG_GLOBAL_MCAST_ENABLED;
++	br_qinq_mc_notify(BR_QINQ_MC_POLICY, 0);
+ 	br_multicast_toggle_vlan(vlan, on);
+ 
+ 	return true;
+@@ -4983,13 +4989,11 @@
+ }
+ EXPORT_SYMBOL_GPL(br_multicast_has_querier_anywhere);
+ 
+-/* Return the complete native bridge output set for unfiltered IGMPv2.
+- * The switch cannot emulate source lists, router ports or MAC conversion.
+- */
+-int br_qinq_ipv4_mc_members(struct net_device *dev, __be32 group, u32 *ports,
+-			    unsigned int limit)
+-{
+-	struct br_ip key = { .dst.ip4 = group, .proto = htons(ETH_P_IP) };
++/* Return the complete bridge/VID output set for unfiltered IGMPv2. */
++int br_qinq_ipv4_mc_members_vlan(struct net_device *dev, __be32 group, u16 vid,
++				u32 *ports, unsigned int limit)
++{
++	struct br_ip key = { .dst.ip4 = group, .proto = htons(ETH_P_IP), .vid = vid };
+ 	struct net_bridge_mdb_entry *entry;
+ 	struct net_bridge_port_group *pg;
+ 	struct net_bridge_mcast *ctx;
+@@ -5003,9 +5007,22 @@
+ 
+ 	br = netdev_priv(dev);
+ 	ctx = &br->multicast_ctx;
++	rcu_read_lock();
+ 	spin_lock_bh(&br->multicast_lock);
+-	if (br_vlan_enabled(dev) || !br_opt_get(br, BROPT_MULTICAST_ENABLED) ||
+-	    ctx->multicast_igmp_version != 2 || !ctx->multicast_querier ||
++	if (br_vlan_enabled(dev) != !!vid || !br_opt_get(br, BROPT_MULTICAST_ENABLED))
++		goto out;
++	if (vid) {
++		struct net_bridge_vlan_group *vg = br_vlan_group_rcu(br);
++		struct net_bridge_vlan *v = vg ? br_vlan_find(vg, vid) : NULL;
++
++		if (!v || !br_vlan_is_brentry(v) || br_mst_enabled(dev) ||
++		    READ_ONCE(v->state) != BR_STATE_FORWARDING)
++			goto out;
++		ctx = &v->br_mcast_ctx;
++		if (br_multicast_ctx_vlan_global_disabled(ctx))
++			goto out;
++	}
++	if (ctx->multicast_igmp_version != 2 || !ctx->multicast_querier ||
+ 	    !hlist_empty(&ctx->ip4_mc_router_list) ||
+ 	    !__br_multicast_querier_exists(ctx, &ctx->ip4_other_query, false))
+ 		goto out;
+@@ -5023,7 +5040,8 @@
+ 
+ 		if (pg->filter_mode != MCAST_EXCLUDE || !hlist_empty(&pg->src_list) ||
+ 		    (pg->flags & MDB_PG_FLAGS_BLOCKED) ||
+-		    (p->flags & (BR_MULTICAST_TO_UNICAST | BR_ISOLATED | BR_PORT_LOCKED)))
++		    (p->flags & (BR_MULTICAST_TO_UNICAST | BR_ISOLATED | BR_PORT_LOCKED)) ||
++		    (vid && (p->flags & BR_VLAN_TUNNEL)))
+ 			goto out;
+ 		if (p->state != BR_STATE_FORWARDING)
+ 			continue;
+@@ -5036,9 +5054,10 @@
+ 	ret = count;
+ out:
+ 	spin_unlock_bh(&br->multicast_lock);
++	rcu_read_unlock();
+ 	return ret;
+ }
+-EXPORT_SYMBOL_GPL(br_qinq_ipv4_mc_members);
++EXPORT_SYMBOL_GPL(br_qinq_ipv4_mc_members_vlan);
+ 
+ 
+ 
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -768,7 +768,7 @@
+ {
+ 	struct net_bridge *br = p->br;
+ 
+-	if (mask & (BR_MULTICAST_TO_UNICAST | BR_ISOLATED | BR_PORT_LOCKED))
++	if (mask & (BR_MULTICAST_TO_UNICAST | BR_ISOLATED | BR_PORT_LOCKED | BR_VLAN_TUNNEL))
+ 		br_qinq_mc_notify(BR_QINQ_MC_POLICY, 0);
+ 
+ 	if (mask & BR_AUTO_MASK)
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -2116,6 +2116,8 @@
+ 
+ 	/* right now notifications are done only with rtnl held */
+ 	ASSERT_RTNL();
++	if (br_opt_get(br, BROPT_MCAST_VLAN_SNOOPING_ENABLED))
++		br_qinq_mc_notify(BR_QINQ_MC_POLICY, 0);
+ 
+ 	if (p) {
+ 		ifindex = p->dev->ifindex;

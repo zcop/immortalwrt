@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/dsa/qinq_mcast.h>
+#include <linux/dsa/yt921x_qinq.h>
 #include <linux/rtnetlink.h>
 
 #include "yt921x_internal.h"
@@ -20,6 +21,7 @@ MODULE_PARM_DESC(qinq_multicast, "Enable experimental routed IPv4 QinQ multicast
 struct yt921x_mc_rule {
 	__be32 group;
 	int ifindex;
+	u16 vid;
 	u16 cvid;
 	u8 ports;
 };
@@ -43,7 +45,7 @@ static bool yt921x_mc_same_rule(const struct yt921x_mc_rule *a,
 			      const struct yt921x_mc_rule *b)
 {
 	return a->group == b->group && a->ifindex == b->ifindex &&
-	       a->cvid == b->cvid && a->ports == b->ports;
+	       a->vid == b->vid && a->cvid == b->cvid && a->ports == b->ports;
 }
 
 static void yt921x_mc_slice(const struct yt921x_mc_rule *rule,
@@ -243,7 +245,9 @@ static bool yt921x_mc_target(struct yt921x_priv *priv, struct net_device *br,
 	struct list_head *iter = &br->adj_list.lower;
 	struct net_device *lower;
 
-	if (!count || count > YT921X_MC_NUM_PORTS || br_vlan_enabled(br))
+	if (!count || count > YT921X_MC_NUM_PORTS ||
+	    (rule->vid && (!dsa_yt921x_qinq_customer_vid_valid(&priv->ds, rule->vid) ||
+			  br_mst_enabled(br))))
 		return false;
 
 	rule->ports = 0;
@@ -260,6 +264,26 @@ static bool yt921x_mc_target(struct yt921x_priv *priv, struct net_device *br,
 		    !(BIT(dp->index) & YT921X_MC_PORTS))
 			return false;
 		cpu = READ_ONCE(dp->cpu_dp);
+		if (rule->vid) {
+			struct bridge_vlan_info info;
+
+			for (i = 0; i < count; i++)
+				if (ifindices[i] == lower->ifindex)
+					break;
+			if (i == count)
+				continue;
+			if (!cpu || cpu->index != YT921X_MC_CPU ||
+			    !READ_ONCE(priv->bridge_vlan_filtering[dp->index]) ||
+			    READ_ONCE(priv->bridge_vlan_fault[dp->index]) ||
+			    !netif_running(lower) || !netif_carrier_ok(lower) ||
+			    READ_ONCE(dp->stp_state) != BR_STATE_FORWARDING ||
+			    br_vlan_get_info_rcu(lower, rule->vid, &info) ||
+			    !(info.flags & BRIDGE_VLAN_INFO_UNTAGGED))
+				return false;
+			rule->cvid = rule->vid;
+			rule->ports |= BIT(dp->index);
+			continue;
+		}
 		cvid = READ_ONCE(priv->tag_8021q_pvid[dp->index]);
 		if (!cpu || cpu->index != YT921X_MC_CPU || !cvid ||
 		    cvid == dsa_tag_8021q_standalone_vid(dp) ||
@@ -280,19 +304,22 @@ static bool yt921x_mc_target(struct yt921x_priv *priv, struct net_device *br,
 	return hweight8(rule->ports) == count;
 }
 
-bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *br,
+bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *out,
 			__be32 group, const u32 *ifindices, unsigned int count,
 			struct dsa_qinq_ipv4_mc_path *path)
 {
 	struct yt921x_priv *priv = yt921x_to_priv(ds);
-	struct yt921x_mc_rule rule = { .group = group, .ifindex = br->ifindex };
+	struct yt921x_mc_rule rule = { .group = group, .ifindex = out->ifindex };
 	struct yt921x_qinq_mc *mc = READ_ONCE(priv->qinq_mc);
+	struct net_device *br;
 	struct dsa_port *cpu;
 	unsigned int i;
 	int free = -1;
 
-	if (!mc || !READ_ONCE(ds->qinq_ipv4_mc_enabled) ||
-	    !yt921x_mc_target(priv, br, ifindices, count, &rule))
+	if (!mc || !READ_ONCE(ds->qinq_ipv4_mc_enabled))
+		return false;
+	br = dsa_qinq_ipv4_mc_output_bridge(out, &rule.vid);
+	if (!br || !yt921x_mc_target(priv, br, ifindices, count, &rule))
 		return false;
 
 	spin_lock_bh(&mc->lock);
@@ -307,7 +334,7 @@ bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *br,
 		}
 		if (!mc->requests[i].group && free < 0)
 			free = i;
-		if (mc->requests[i].group == group && mc->requests[i].ifindex == br->ifindex)
+		if (mc->requests[i].group == group && mc->requests[i].ifindex == out->ifindex)
 			free = i;
 	}
 	if (free >= 0)
@@ -320,25 +347,29 @@ bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *br,
 
 static bool yt921x_mc_resolve(struct yt921x_priv *priv, struct yt921x_mc_rule *rule)
 {
-	struct net_device *br;
+	struct net_device *out, *br;
 	u32 ifindices[YT921X_MC_NUM_PORTS];
+	u16 vid;
 	u64 vlan;
 	int count;
 	bool ok = false;
+	u32 members;
 
 	rcu_read_lock();
-	br = dev_get_by_index_rcu(&init_net, rule->ifindex);
-	if (br) {
-		count = br_qinq_ipv4_mc_members(br, rule->group, ifindices,
-					       ARRAY_SIZE(ifindices));
+	out = dev_get_by_index_rcu(&init_net, rule->ifindex);
+	br = out ? dsa_qinq_ipv4_mc_output_bridge(out, &vid) : NULL;
+	if (br && rule->vid == vid) {
+		count = br_qinq_ipv4_mc_members_vlan(br, rule->group, vid, ifindices,
+						    ARRAY_SIZE(ifindices));
 		if (count > 0)
 			ok = yt921x_mc_target(priv, br, ifindices, count, rule);
 	}
 	rcu_read_unlock();
 	if (!ok || yt921x_reg64_read(priv, YT921X_VLANn_CTRL(rule->cvid), &vlan))
 		return false;
-	/* Both membership and egress untagging must already be in place. */
-	return (FIELD_GET(YT921X_VLAN_CTRL_PORTS_M, vlan) & rule->ports) == rule->ports &&
+	/* The routed VLAN must also be installed on the CPU conduit. */
+	members = rule->ports | (rule->vid ? BIT(YT921X_MC_CPU) : 0);
+	return (FIELD_GET(YT921X_VLAN_CTRL_PORTS_M, vlan) & members) == members &&
 	       (FIELD_GET(YT921X_VLAN_CTRL_UNTAG_PORTS_M, vlan) & rule->ports) == rule->ports;
 }
 
@@ -430,7 +461,7 @@ static int yt921x_mc_event(struct notifier_block *nb, unsigned long event, void 
 	return NOTIFY_DONE;
 }
 
-void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port)
+static void yt921x_mc_prune(struct yt921x_priv *priv, u32 ports, u16 vid)
 {
 	struct yt921x_qinq_mc *mc = priv->qinq_mc;
 	struct yt921x_mc_rule rules[YT921X_MC_GROUPS];
@@ -442,7 +473,7 @@ void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port)
 	lockdep_assert_held(&priv->reg_lock);
 	memcpy(rules, mc->rules, sizeof(rules));
 	for (i = 0; i < ARRAY_SIZE(rules); i++) {
-		if (!(rules[i].ports & BIT(port)))
+		if (!(rules[i].ports & ports) || (vid && rules[i].vid != vid))
 			continue;
 		yt921x_mc_invalidate(mc, rules[i].group);
 		rules[i] = (struct yt921x_mc_rule){};
@@ -450,6 +481,16 @@ void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port)
 	}
 	if (changed)
 		yt921x_mc_commit(mc, rules);
+}
+
+void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port)
+{
+	yt921x_mc_prune(priv, BIT(port), 0);
+}
+
+void yt921x_qinq_mc_prune_vlan(struct yt921x_priv *priv, u16 vid)
+{
+	yt921x_mc_prune(priv, YT921X_MC_PORTS, vid);
 }
 
 /* RTNL serializes reconciliation with DSA publishing dp->stp_state after
@@ -472,7 +513,7 @@ void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool forwarding)
 
 			if (r->ports & BIT(port))
 				mc->pruned[port][i] = (struct yt921x_mc_rule){
-					.group = r->group, .ifindex = r->ifindex,
+					.group = r->group, .ifindex = r->ifindex, .vid = r->vid,
 				};
 		}
 		yt921x_qinq_mc_prune_port(priv, port);

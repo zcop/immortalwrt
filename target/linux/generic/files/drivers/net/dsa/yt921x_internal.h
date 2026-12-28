@@ -380,7 +380,8 @@ void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool forwarding);
 void yt921x_qinq_mc_start(struct yt921x_priv *priv);
 void yt921x_qinq_mc_stop(struct yt921x_priv *priv);
 void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port);
-bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *br,
+void yt921x_qinq_mc_prune_vlan(struct yt921x_priv *priv, u16 vid);
+bool yt921x_qinq_mc_path(struct dsa_switch *ds, struct net_device *out,
 		       __be32 group, const u32 *ifindices, unsigned int count,
 		       struct dsa_qinq_ipv4_mc_path *path);
 
@@ -394,6 +395,7 @@ static inline void yt921x_qinq_mc_stp(struct yt921x_priv *priv, int port, bool f
 static inline void yt921x_qinq_mc_start(struct yt921x_priv *priv) {}
 static inline void yt921x_qinq_mc_stop(struct yt921x_priv *priv) {}
 static inline void yt921x_qinq_mc_prune_port(struct yt921x_priv *priv, int port) {}
+static inline void yt921x_qinq_mc_prune_vlan(struct yt921x_priv *priv, u16 vid) {}
 static inline bool yt921x_qinq_mc_owns_block(const struct yt921x_priv *priv,
 					    unsigned int block)
 {

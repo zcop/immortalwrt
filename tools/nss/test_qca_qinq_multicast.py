@@ -204,6 +204,7 @@ bridge_mock = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+typedef uint16_t u16;
 typedef uint32_t u32, __be32;
 #define EXPORT_SYMBOL_GPL(name)
 #define ETH_P_IP 0x0800
@@ -213,14 +214,17 @@ typedef uint32_t u32, __be32;
 #define BR_MULTICAST_TO_UNICAST 2
 #define BR_ISOLATED 4
 #define BR_PORT_LOCKED 8
+#define BR_VLAN_TUNNEL 16
 #define BR_STATE_FORWARDING 3
 struct net_device { int ifindex; bool bridge, running, vlan; void *priv; };
-struct br_ip { union { __be32 ip4; } dst; unsigned short proto; };
+struct br_ip { union { __be32 ip4; } dst; u16 proto, vid; };
 struct net_bridge_mcast {
     int multicast_igmp_version, multicast_querier;
     int ip4_mc_router_list, ip4_other_query;
 };
 struct net_bridge { struct net_bridge_mcast multicast_ctx; int multicast_lock; bool enabled; };
+struct net_bridge_vlan { struct net_bridge_mcast br_mcast_ctx; int state; bool present; };
+struct net_bridge_vlan_group { struct net_bridge_vlan vlan; };
 struct net_bridge_port { struct net_device *dev; unsigned int flags; int state; };
 struct net_bridge_port_group {
     struct { struct net_bridge_port *port; } key;
@@ -228,8 +232,9 @@ struct net_bridge_port_group {
     int filter_mode, src_list, flags;
 };
 struct net_bridge_mdb_entry { struct net_bridge_port_group *ports; bool host_joined; };
-static struct net_bridge_mdb_entry mdb;
-static bool has_entry = true;
+static struct net_bridge_vlan_group vlan_group;
+static struct net_bridge_mdb_entry mdb, vlan_mdb;
+static bool has_entry = true, vlan_snooping;
 static bool ipv4_is_multicast(__be32 address) { return (ntohl(address) >> 28) == 14; }
 static bool ipv4_is_local_multicast(__be32 address) { return (ntohl(address) >> 8) == 0xe00000; }
 static void spin_lock_bh(int *held) { assert((*held)++ == 0); }
@@ -238,18 +243,35 @@ static void spin_unlock_bh(int *held) { assert((*held)-- == 1); }
 #define netif_running(dev) ((dev)->running)
 #define netdev_priv(dev) ((dev)->priv)
 #define br_vlan_enabled(dev) ((dev)->vlan)
+#define br_mst_enabled(dev) false
+#define br_vlan_group_rcu(br) (&vlan_group)
+#define br_vlan_is_brentry(vlan) ((vlan)->present)
+#define READ_ONCE(value) (value)
+#define br_multicast_ctx_vlan_global_disabled(ctx) (!vlan_snooping)
+#define rcu_read_lock() ((void)0)
+#define rcu_read_unlock() ((void)0)
 #define br_opt_get(br, opt) ((br)->enabled)
 #define hlist_empty(ptr) (!*(ptr))
 #define mlock_dereference(pg, br) ((pg))
 #define __br_multicast_querier_exists(ctx, other, v6) (!*(other))
+static struct net_bridge_vlan *br_vlan_find(struct net_bridge_vlan_group *vg, u16 vid)
+{
+    return vid == 35 ? &vg->vlan : NULL;
+}
 static struct net_bridge_mdb_entry *br_mdb_ip_get(struct net_bridge *br, struct br_ip *key)
 {
     assert(br->multicast_lock == 1 && key->proto == htons(ETH_P_IP));
     assert(key->dst.ip4 == htonl(0xef157801));
-    return has_entry ? &mdb : NULL;
+    return key->vid == 35 ? &vlan_mdb : has_entry ? &mdb : NULL;
 }
 '''
 bridge_checks = r'''
+static int br_qinq_ipv4_mc_members(struct net_device *dev, __be32 group, u32 *ports,
+                                  unsigned int limit)
+{
+    return br_qinq_ipv4_mc_members_vlan(dev, group, 0, ports, limit);
+}
+
 int main(void)
 {
     struct net_bridge br = { .multicast_ctx = {2, 1, 0, 0}, .enabled = true };
@@ -286,12 +308,30 @@ int main(void)
     bridge.vlan = false;
     has_entry = false;
     assert(!br_qinq_ipv4_mc_members(&bridge, address, selected, 2));
+    vlan_group.vlan = (struct net_bridge_vlan){
+        .br_mcast_ctx = {2, 1, 0, 0}, .state = BR_STATE_FORWARDING, .present = true,
+    };
+    vlan_mdb.ports = &second;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == -EOPNOTSUPP);
+    bridge.vlan = true;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == -EOPNOTSUPP);
+    vlan_snooping = true;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == 1 && selected[0] == 7);
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 36, selected, 2) == -EOPNOTSUPP);
+    vlan_group.vlan.state = 0;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == -EOPNOTSUPP);
+    vlan_group.vlan.state = BR_STATE_FORWARDING;
+    ports[1].flags = BR_VLAN_TUNNEL;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == -EOPNOTSUPP);
+    ports[1].flags = 0;
+    vlan_group.vlan.br_mcast_ctx.ip4_mc_router_list = 1;
+    assert(br_qinq_ipv4_mc_members_vlan(&bridge, address, 35, selected, 2) == -EOPNOTSUPP);
     assert(!br.multicast_lock);
-    puts("PASS: native MDB joins, blocked ports, unsupported receivers and last leave");
+    puts("PASS: native and VID-specific MDB joins, policy checks and last leave");
 }
 '''
 source = '\n'.join((bridge_mock,
-    function('net/bridge/br_multicast.c', 'br_qinq_ipv4_mc_members'), bridge_checks))
+    function('net/bridge/br_multicast.c', 'br_qinq_ipv4_mc_members_vlan'), bridge_checks))
 with tempfile.TemporaryDirectory(prefix='qca-qinq-mdb-') as tmp:
     cfile = Path(tmp) / 'check.c'
     binary = Path(tmp) / 'check'

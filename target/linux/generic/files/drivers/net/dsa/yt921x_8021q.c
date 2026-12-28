@@ -889,6 +889,7 @@ int yt921x_8021q_bridge_vlan(struct yt921x_priv *priv, int port,
 	old_members = priv->bridge_vlan_members[vid];
 	old_untagged = priv->bridge_vlan_untagged[vid];
 	old_pvid = priv->bridge_pvid[port];
+	yt921x_qinq_mc_prune_vlan(priv, vid);
 	if (add) {
 		priv->bridge_vlan_members[vid] |= BIT(port);
 		if (!dsa_is_cpu_port(ds, port) &&

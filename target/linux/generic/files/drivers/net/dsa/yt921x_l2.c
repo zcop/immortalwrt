@@ -1473,8 +1473,7 @@ yt921x_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 		return 0;
 
 	mutex_lock(&priv->reg_lock);
-	if (vlan_filtering)
-		yt921x_qinq_mc_prune_port(priv, port);
+	yt921x_qinq_mc_prune_port(priv, port);
 	do {
 		if (priv->tag_8021q) {
 			res = yt921x_8021q_filtering(priv, port, vlan_filtering,

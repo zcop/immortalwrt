@@ -53,7 +53,7 @@ mc_code = '\n'.join((
     re.search(r'enum yt921x_acl_type \{.*?^};', ''.join(header), re.M | re.S).group(0),
     mc[mc.index('#define YT921X_MC_BLOCK'):mc.index('static bool qinq_multicast;')],
     mc[mc.index('struct yt921x_mc_rule {'):mc.index('static bool yt921x_mc_target(')],
-    mc[mc.index('void yt921x_qinq_mc_prune_port('):mc.index('void yt921x_qinq_mc_start(')],
+    mc[mc.index('static void yt921x_mc_prune('):mc.index('void yt921x_qinq_mc_start(')],
 ))
 preamble = r'''
 #include <arpa/inet.h>
@@ -407,8 +407,8 @@ int main(void) {
  {
   struct yt921x_qinq_mc backend = { .priv = &priv };
   struct yt921x_mc_rule rules[] = {
-   { htonl(0xef000001), 12, 3088, BIT(0) | BIT(1) },
-   { htonl(0xef800001), 12, 3088, BIT(2) },
+   { .group = htonl(0xef000001), .ifindex = 12, .cvid = 3088, .ports = BIT(0) | BIT(1) },
+   { .group = htonl(0xef800001), .ifindex = 12, .cvid = 3088, .ports = BIT(2) },
   };
   reset();
   priv.qinq_mc = &backend;
@@ -436,6 +436,28 @@ int main(void) {
   assert(!priv.ds.qinq_ipv4_mc_enabled && !backend.ready[1].group);
   assert(withdrawn == htonl(0xef800001) && !registers[YT921X_ACLn_ENTRY(46)/4]);
   puts("PASS: multicast ACL separates aliased groups, prunes a port and disables on readback error");
+  reset();
+  withdrawn = 0;
+  memset(&backend, 0, sizeof(backend));
+  backend.priv = &priv;
+  priv.qinq_mc = &backend;
+  priv.ds.qinq_ipv4_mc_enabled = true;
+  rules[0] = (struct yt921x_mc_rule){
+   .group = htonl(0xef000001), .ifindex = 12, .vid = 35, .cvid = 35, .ports = BIT(0) | BIT(1),
+  };
+  rules[1] = (struct yt921x_mc_rule){
+   .group = rules[0].group, .ifindex = 13, .vid = 36, .cvid = 36, .ports = BIT(2),
+  };
+  yt921x_mc_commit(&backend, rules);
+  assert(priv.ds.qinq_ipv4_mc_enabled && !withdrawn);
+  yt921x_qinq_mc_stp(&priv, 1, false);
+  assert(backend.pruned[1][0].vid == 35 && !backend.rules[0].group);
+  assert(backend.rules[1].vid == 36);
+  yt921x_qinq_mc_prune_vlan(&priv, 35);
+  assert(backend.rules[1].vid == 36);
+  yt921x_qinq_mc_prune_vlan(&priv, 36);
+  assert(!backend.rules[1].group && !registers[YT921X_ACLn_ENTRY(46)/4]);
+  puts("PASS: multicast VLAN withdrawal and STP recovery preserve VID identity");
  }
  reset();
  assert(!yt921x_8021q_port_enter(&priv,8)); assert(!yt921x_8021q_port_enter(&priv,4));
