@@ -1,0 +1,161 @@
+Permit fixed-endpoint DS-Lite over one registered 802.1Q upper.
+
+Validate the underlay at packet observation and rule creation. Reuse the
+standalone QinQ resolver for the exact port, customer VID and firmware leaf.
+
+--- a/frontends/cmn/ecm_ipv6.c
++++ b/frontends/cmn/ecm_ipv6.c
+@@ -1596,7 +1596,28 @@
+ #if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
+ static bool qinq_dslite;
+ module_param(qinq_dslite, bool, 0444);
+-MODULE_PARM_DESC(qinq_dslite, "Accelerate point-to-point DS-Lite over a standalone QinQ WAN");
++MODULE_PARM_DESC(qinq_dslite, "Accelerate DS-Lite over a standalone QinQ WAN or its 802.1Q upper");
++
++/* Caller holds RCU. Require a live standalone port and the exact VLAN upper. */
++bool ecm_ipv6_dslite_underlay(struct net_device *wan)
++{
++	struct net_device *port;
++
++	if (!wan || !netif_running(wan) || !netif_carrier_ok(wan) ||
++	    netdev_master_upper_dev_get_rcu(wan) ||
++	    (wan->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD))
++		return false;
++	if (!is_vlan_dev(wan))
++		return ecm_nss_qinq_is_port(wan);
++
++	port = vlan_dev_real_dev(wan);
++	return vlan_dev_vlan_proto(wan) == htons(ETH_P_8021Q) &&
++	       ecm_nss_qinq_is_port(port) && netif_running(port) &&
++	       netif_carrier_ok(port) && !netdev_master_upper_dev_get_rcu(port) &&
++	       !(port->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD) &&
++	       __vlan_find_dev_deep_rcu(port, htons(ETH_P_8021Q),
++					vlan_dev_vlan_id(wan)) == wan;
++}
+ 
+ /* The tunnel must bind the observed underlay and both configured endpoints. */
+ static bool ecm_ipv6_dslite_match(struct net_device *tun, struct net_device *wan,
+@@ -1604,12 +1625,10 @@
+ {
+ 	const struct ip6_tnl *t;
+ 
+-	if (!tun || !wan || !netif_running(tun) || !netif_running(wan) ||
+-	    !ecm_nss_qinq_is_port(wan) || netdev_master_upper_dev_get_rcu(wan) ||
++	if (!tun || !netif_running(tun) || !ecm_ipv6_dslite_underlay(wan) ||
+ 	    tun->type != ARPHRD_TUNNEL6 || !tun->rtnl_link_ops ||
+ 	    strcmp(tun->rtnl_link_ops->kind, "ip6tnl") ||
+-	    (tun->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD) ||
+-	    (wan->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD))
++	    (tun->priv_flags_ext & IFF_EXT_HW_NO_OFFLOAD))
+ 		return false;
+ 	t = netdev_priv(tun);
+ 	return READ_ONCE(t->parms.link) == wan->ifindex &&
+@@ -2095,7 +2114,7 @@
+ 
+ 	if (!qinq_dslite || hdr->nexthdr != IPPROTO_IPIP || !in ||
+ 	    skb->pkt_type != PACKET_HOST || skb->data != skb_network_header(skb) ||
+-	    READ_ONCE(ecm_front_end_ipv6_stopped) || !ecm_nss_qinq_is_port(in) ||
++	    READ_ONCE(ecm_front_end_ipv6_stopped) || !ecm_ipv6_dslite_underlay(in) ||
+ 	    secpath_exists(skb) || !xfrm6_policy_check(NULL, XFRM_POLICY_IN, skb))
+ 		return NF_ACCEPT;
+ 
+--- a/frontends/include/ecm_front_end_ipv6.h
++++ b/frontends/include/ecm_front_end_ipv6.h
+@@ -102,4 +102,5 @@
+ 
+ #if defined(ECM_FRONT_END_NSS_ENABLE) && defined(ECM_INTERFACE_TUNIPIP6_ENABLE)
+ bool ecm_nss_qinq_is_port(struct net_device *dev);
++bool ecm_ipv6_dslite_underlay(struct net_device *wan);
+ #endif
+--- a/frontends/nss/ecm_nss_non_ported_ipv6.c
++++ b/frontends/nss/ecm_nss_non_ported_ipv6.c
+@@ -60,8 +60,8 @@
+ #include <net/netfilter/ipv6/nf_defrag_ipv6.h>
+ #ifdef ECM_INTERFACE_VLAN_ENABLE
+ #include <linux/../../net/8021q/vlan.h>
++#endif
+ #include <linux/if_vlan.h>
+-#endif
+ 
+ /*
+  * Debug output levels
+@@ -95,6 +95,7 @@
+ #include "ecm_nss_ipv6.h"
+ #include "ecm_nss_common.h"
+ #include "ecm_front_end_common.h"
++#include "ecm_front_end_ipv6.h"
+ 
+ static int ecm_nss_non_ported_ipv6_accelerated_count = 0;		/* Number of Non-Ported connections currently offloaded */
+ 
+@@ -314,33 +315,49 @@
+ 
+ #ifdef ECM_INTERFACE_TUNIPIP6_ENABLE
+ /* A point-to-point DS-Lite outer flow uses one registered tunnel node and
+- * one standalone QinQ Ethernet port. The tunnel must bind the actual WAN.
++ * one standalone QinQ port or its 802.1Q upper as the actual WAN.
+  */
+ static int ecm_nss_dslite_qinq_side(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *wire[], int wire_first,
+ 	struct ecm_db_iface_instance *peer[], int peer_first,
+ 	struct ecm_nss_qinq_side *side)
+ {
+-	struct net_device *wan, *tun;
++	struct net_device *port, *wan, *tun;
+ 	struct ip6_tnl *tunnel;
+ 	ip_addr_t local, remote, src, dst;
++	int last = ECM_DB_IFACE_HEIRARCHY_MAX - 1;
+ 	int outer, ret = 0;
+ 
+ 	if (ecm_db_connection_protocol_get(ci) != IPPROTO_IPIP ||
+ 	    !ecm_db_connection_is_routed_get(ci) ||
+-	    peer_first != ECM_DB_IFACE_HEIRARCHY_MAX - 1 ||
++	    peer_first != last ||
+ 	    ecm_db_iface_type_get(peer[peer_first]) != ECM_DB_IFACE_TYPE_TUNIPIP6)
+ 		return 0;
+-	wan = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(wire[wire_first]));
+-	if (!wan)
++	if (wire_first > last)
+ 		return -ENODEV;
+-	if (!ecm_nss_qinq_is_port(wan) && !ecm_nss_qinq_is_upper(wan))
+-		goto out_wan;
++	port = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(wire[wire_first]));
++	if (!port)
++		return -ENODEV;
++	if (!ecm_nss_qinq_is_port(port) && !ecm_nss_qinq_is_upper(port))
++		goto out_port;
+ 
+ 	ret = -EOPNOTSUPP;
+-	if (wire_first != ECM_DB_IFACE_HEIRARCHY_MAX - 1 ||
+-	    !ecm_nss_qinq_is_port(wan) || netdev_master_upper_dev_get_rcu(wan) ||
+-	    !netif_running(wan) || !netif_carrier_ok(wan))
++	if (!ecm_nss_qinq_is_port(port) ||
++	    ecm_db_iface_type_get(wire[wire_first]) != ECM_DB_IFACE_TYPE_ETHERNET)
++		goto out_port;
++	wan = port;
++	if (wire_first == last - 1 && ecm_db_iface_type_get(wire[last]) == ECM_DB_IFACE_TYPE_VLAN) {
++		wan = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(wire[last]));
++		if (!wan) {
++			ret = -ENODEV;
++			goto out_port;
++		}
++		if (!is_vlan_dev(wan) || vlan_dev_real_dev(wan) != port)
++			goto out_wan;
++	} else if (wire_first != last) {
++		goto out_port;
++	}
++	if (!ecm_ipv6_dslite_underlay(wan))
+ 		goto out_wan;
+ 	tun = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(peer[peer_first]));
+ 	if (!tun)
+@@ -367,7 +384,10 @@
+ out_tunnel:
+ 	dev_put(tun);
+ out_wan:
+-	dev_put(wan);
++	if (wan != port)
++		dev_put(wan);
++out_port:
++	dev_put(port);
+ 	return ret;
+ }
+ #endif
