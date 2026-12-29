@@ -1,0 +1,49 @@
+Subject: mac80211: send ordinary EAPOL through NSS AP Ethernet TX
+
+NSS AP vdevs use Ethernet encapsulation and CR881x does not advertise
+nl80211 control-port TX. Hostapd therefore sends the WPA EAPOL handshake
+through the ordinary Ethernet transmit path. Keep explicit control-port
+handling and AP-VLAN station scoping from the upstream NSS refresh, while
+allowing an uploaded unicast EAPOL frame on an NSS AP to use the Ethernet
+offload path.
+
+The station and interface checks keep this exception out of AP-VLAN and
+multicast paths. Frames without an uploaded station retain the existing
+software fallback.
+
+Signed-off-by: zcop <hongson.hn@gmail.com>
+
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -5297,6 +5297,12 @@
+ 	struct ieee80211_key *key = NULL;
+ 	struct sta_info *sta;
+ 	bool port_control = ctrl_flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO;
++	bool nss_ap_eapol = !port_control &&
++		ehdr->h_proto == htons(ETH_P_PAE) &&
++		sdata->vif.type == NL80211_IFTYPE_AP &&
++		(sdata->vif.offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED) &&
++		ieee80211_hw_check(&sdata->local->hw, SUPPORTS_NSS_OFFLOAD) &&
++		!is_multicast_ether_addr(ehdr->h_dest);
+ 
+ 	rcu_read_lock();
+ 
+@@ -5303,7 +5309,8 @@
+ 	if (port_control) {
+ 		if (!(sdata->vif.offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED))
+ 			goto skip_offload;
+-	} else if (unlikely(sdata->control_port_protocol == ehdr->h_proto)) {
++	} else if (unlikely(sdata->control_port_protocol == ehdr->h_proto) &&
++		   !nss_ap_eapol) {
+ 		goto skip_offload;
+ 	}
+ 
+@@ -5313,6 +5320,8 @@
+ 	}
+ 
+ 	if (ieee80211_hw_check(&sdata->local->hw, SUPPORTS_NSS_OFFLOAD)) {
++		if (nss_ap_eapol && (IS_ERR_OR_NULL(sta) || !sta->uploaded))
++			goto skip_offload;
+ 		if (IS_ERR_OR_NULL(sta) && !is_multicast_ether_addr(ehdr->h_dest) &&
+ 		    (sdata->vif.type == NL80211_IFTYPE_AP ||
+ 		     sdata->vif.type == NL80211_IFTYPE_AP_VLAN))
