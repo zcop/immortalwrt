@@ -1,0 +1,111 @@
+Allow VLAN-aware Wi-Fi bridging to an untagged QinQ access port.
+
+Recover the candidate VID from the wired egress PVID when bridge
+postrouting sees an untagged packet. Require one forwarding VLAN on each
+access port, the same PVID, and exact VID-qualified FDB ownership for both
+endpoints. Keep the wire access port on the existing exact QinQ firmware
+leaf. Preserve the tagged-trunk checks and topology invalidation.
+
+--- a/frontends/nss/ecm_nss_common.c
++++ b/frontends/nss/ecm_nss_common.c
+@@ -141,7 +141,8 @@
+ 
+ /*
+  * Bridge one Wi-Fi port and one QinQ port. For a filtering bridge, match
+- * the packet direction, access PVID, trunk membership and both FDB entries. FDB misses/changes are retryable, never a guessed port.
++ * the packet direction, VLAN membership and both VID-qualified FDB entries.
++ * FDB misses and moves are retryable.
+  */
+ int ecm_nss_qinq_bridge_validate(struct ecm_db_connection_instance *ci,
+ 	struct ecm_db_iface_instance *from_ifaces[], int from_first,
+@@ -154,7 +155,7 @@
+ 	unsigned long restricted = BR_ISOLATED | BR_PORT_LOCKED | BR_PORT_MAB |
+ 		BR_PROXYARP | BR_PROXYARP_WIFI | BR_NEIGH_SUPPRESS |
+ 		BR_NEIGH_VLAN_SUPPRESS | BR_VLAN_TUNNEL;
+-	bool from_qinq, to_qinq, aware;
++	bool from_qinq, to_qinq, aware, wired_access = false;
+ 	int ret = -EOPNOTSUPP;
+ 
+ 	if (ecm_db_connection_is_routed_get(ci))
+@@ -184,23 +185,30 @@
+ 		struct net_device *wired = from_qinq ? from : to;
+ 		struct net_device *wifi = from_qinq ? to : from;
+ 		struct bridge_vlan_info info;
+-		u16 proto, pvid;
++		u16 proto, pvid, wired_flags;
+ 
+ 		if (!skb || !vid || br_mst_enabled(br) ||
+ 		    br_vlan_get_proto(br, &proto) || proto != ETH_P_8021Q ||
+ 		    br_vlan_get_pvid_rcu(wifi, &pvid) || pvid != vid ||
+ 		    br_vlan_get_info_rcu(wifi, vid, &info) ||
+ 		    !(info.flags & BRIDGE_VLAN_INFO_UNTAGGED) ||
+-		    br_vlan_get_info_rcu(wired, vid, &info) ||
+-		    (info.flags & (BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED)))
++		    br_vlan_get_info_rcu(wired, vid, &info))
+ 			goto out;
+-		if (skb->dev == wired && skb->skb_iif == wifi->ifindex) {
++
++		wired_flags = info.flags & (BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED);
++		wired_access = wired_flags == (BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED);
++		if (wired_flags && !wired_access)
++			goto out;
++
++		if (!((skb->dev == wired && skb->skb_iif == wifi->ifindex) ||
++		      (skb->dev == wifi && skb->skb_iif == wired->ifindex)))
++			goto out;
++		if (skb->dev == wired && !wired_access) {
+ 			if (!skb_vlan_tag_present(skb) ||
+ 			    skb->vlan_proto != htons(ETH_P_8021Q) ||
+ 			    skb_vlan_tag_get(skb) != vid)
+ 				goto out;
+-		} else if (skb->dev != wifi || skb->skb_iif != wired->ifindex ||
+-			   skb_vlan_tag_present(skb)) {
++		} else if (skb_vlan_tag_present(skb)) {
+ 			goto out;
+ 		}
+ 		if (!skb_mac_header_was_set(skb))
+@@ -222,13 +230,15 @@
+ 	if (eth && !ether_addr_equal(mac, skb->skb_iif == from->ifindex ?
+ 				    eth->h_source : eth->h_dest))
+ 		goto out;
+-	if (!ecm_nss_qinq_bridge_mac_matches(br, from, mac, aware ? vid : 0, !from_qinq))
++	if (!ecm_nss_qinq_bridge_mac_matches(br, from, mac, aware ? vid : 0,
++					    !from_qinq || wired_access))
+ 		goto out;
+ 	ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_TO_NAT, mac);
+ 	if (eth && !ether_addr_equal(mac, skb->skb_iif == from->ifindex ?
+ 				    eth->h_dest : eth->h_source))
+ 		goto out;
+-	if (ecm_nss_qinq_bridge_mac_matches(br, to, mac, aware ? vid : 0, !to_qinq))
++	if (ecm_nss_qinq_bridge_mac_matches(br, to, mac, aware ? vid : 0,
++					   !to_qinq || wired_access))
+ 		ret = 0;
+ out:
+ 	if (from)
+@@ -353,15 +363,19 @@
+ 		goto unlock;
+ 	}
+ 	if (!ecm_db_connection_is_routed_get(ci) && br_vlan_enabled(br)) {
+-		/* The pair validator checks the Wi-Fi access PVID against this
+-		 * candidate again and qualifies both live ports and the packet.
++		/* Bridge postrouting sees the egress VLAN form. Recover the
++		 * candidate VID from an access PVID when the tag was stripped.
++		 * The pair validator qualifies both ports and the packet.
+ 		 */
+-		if (skb && skb->dev == port && skb_vlan_tag_present(skb) &&
+-		    skb->vlan_proto == htons(ETH_P_8021Q))
+-			cvid = skb_vlan_tag_get(skb);
+-		else if (skb && skb->dev && skb->dev->ieee80211_ptr &&
+-			 netdev_master_upper_dev_get_rcu(skb->dev) == br)
++		if (skb && skb->dev == port) {
++			if (!skb_vlan_tag_present(skb))
++				br_vlan_get_pvid_rcu(port, &cvid);
++			else if (skb->vlan_proto == htons(ETH_P_8021Q))
++				cvid = skb_vlan_tag_get(skb);
++		} else if (skb && skb->dev && skb->dev->ieee80211_ptr &&
++			   netdev_master_upper_dev_get_rcu(skb->dev) == br) {
+ 			br_vlan_get_pvid_rcu(skb->dev, &cvid);
++		}
+ 		if (!cvid || cvid >= VLAN_VID_MASK ||
+ 		    (dp->ds->dst->tag_ops->proto == DSA_TAG_PROTO_YT921X_QINQ &&
+ 		     !dsa_yt921x_qinq_customer_vid_valid(dp->ds, cvid))) {
