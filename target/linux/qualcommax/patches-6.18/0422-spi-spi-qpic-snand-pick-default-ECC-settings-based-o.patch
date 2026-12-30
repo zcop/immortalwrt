@@ -26,10 +26,10 @@ Signed-off-by: Ziyang Huang <hzyitc@outlook.com>
  	struct nand_ecc_props *user = &nand->ecc.user_conf;
  	struct nand_ecc_props *conf = &nand->ecc.ctx.conf;
  	struct mtd_info *mtd = nanddev_to_mtd(nand);
-@@ -266,13 +265,16 @@ static int qcom_spi_ecc_init_ctx_pipelin
- 	if (user->step_size && user->strength) {
- 		ecc_cfg->step_size = user->step_size;
- 		ecc_cfg->strength = user->strength;
+@@ -276,13 +275,16 @@ static int qcom_spi_ecc_init_ctx_pipelin
+ 		 */
+ 		ecc_cfg->step_size = NANDC_STEP_SIZE;
+ 		ecc_cfg->strength = mtd->oobsize > 64 ? 8 : 4;
 -	} else if (reqs->step_size && reqs->strength) {
 -		ecc_cfg->step_size = reqs->step_size;
 -		ecc_cfg->strength = reqs->strength;
