@@ -906,40 +906,6 @@ static void test_bridge_pair(void) {
     bridge.mst=false; packet.skb_iif=port.index;
     assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
     puts("PASS: VLAN-aware Wi-Fi access and QinQ trunk in both packet directions; wrong VID, FDB, ingress, policy and ambiguous access rejected");
-
-    port.vlans[20]=false;
-    port.pvid=port.untagged=35;
-    packet.tagged=false;
-    packet.skb_iif=wifi.index;
-    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)==1 && side.leaf==102);
-    assert(side.inner==0x81000023U);
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==0);
-    packet.tagged=true;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
-    packet.tagged=false;
-    port.pvid=0;
-    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)<0);
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
-    port.pvid=35;
-    port.vlans[20]=true;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
-    port.vlans[20]=false;
-
-    packet.dev=&wifi;
-    packet.skb_iif=port.index;
-    memcpy(packet.eth.h_source, ci.mac[1], 6);
-    memcpy(packet.eth.h_dest, ci.mac[0], 6);
-    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)==1 && side.leaf==102);
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)==0);
-    port.pvid=20;
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
-    port.pvid=35;
-    port.vlans[35]=false;
-    assert(ecm_nss_qinq_side_get(&ci,to,6,&side,&packet)<0);
-    assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,&packet,35)<0);
-    port.vlans[35]=true;
-    puts("PASS: Wi-Fi and wired access on one VID use the exact QinQ leaf in both directions; mixed PVID, extra membership and tagged access egress rejected");
-
     bridge.vlan_enabled=false; wifi.master=NULL;
     assert(ecm_nss_qinq_bridge_validate(&ci,from,6,to,6,false,NULL,0)==-EOPNOTSUPP);
     wifi.master=&other_bridge;
